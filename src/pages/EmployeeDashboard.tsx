@@ -7,6 +7,7 @@ import { QrScannerView } from '../components/employee/QrScannerView';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useAuth } from '../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { fetchAuthoritativeJakartaClock } from '../lib/serverClock';
 import { formatIndonesianDate, getJakartaDateKey } from '../lib/utils';
 import type { AttendanceRecord, LeaveRequest, StoreSettings } from '../types';
 
@@ -23,12 +24,9 @@ export const EmployeeDashboard: React.FC = () => {
 
   const syncServerClock = useCallback(async () => {
     try {
-      const res = await fetch('/api/server-time');
-      if (res.ok) {
-        const data = (await res.json()) as { dateKey: string; timeWib: string };
-        setTodayKey(data.dateKey);
-        setServerTimeWib(data.timeWib);
-      }
+      const clock = await fetchAuthoritativeJakartaClock();
+      setTodayKey(clock.dateKey);
+      setServerTimeWib(clock.timeWib);
     } catch {
       // Fallback gracefully if offline
     }

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { Crosshair, Save, Clock, MapPin, Search, ExternalLink, Link2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { reverseGeocodeAddress, searchGeocodeAddress, type SearchAddressItem } from '../../lib/geocode';
 import { getBestEffortPosition, parseGoogleMapsCoordinates } from '../../lib/geolocation';
 import { generateStoreQrToken, parseFriendlyError, sha256Hex } from '../../lib/utils';
 import type { StoreSettings } from '../../types';
@@ -10,12 +11,6 @@ interface StoreSettingsViewProps {
   adminUid: string;
   storeSettings: StoreSettings | null;
   onSaved: () => void;
-}
-
-interface SearchAddressItem {
-  address: string;
-  latitude: number;
-  longitude: number;
 }
 
 export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
@@ -54,22 +49,11 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   }, [storeSettings]);
 
   const reverseLookupAddress = async (lat: number, lng: number): Promise<string> => {
-    try {
-      const res = await fetch(
-        `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
-      );
-      if (res.ok) {
-        const text = await res.text();
-        const data = text ? (JSON.parse(text) as { address?: string }) : {};
-        if (data.address) {
-          setAddress(data.address);
-          return data.address;
-        }
-      }
-    } catch {
-      // Keep manual address editable if reverse lookup fails
+    const resolved = await reverseGeocodeAddress(lat, lng);
+    if (resolved) {
+      setAddress(resolved);
     }
-    return '';
+    return resolved;
   };
 
   const handleUseCurrentGps = async () => {
@@ -144,25 +128,16 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     setMessage(null);
     setSearchResults([]);
     try {
-      const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
-      const rawText = await res.text();
-      let data: { results?: SearchAddressItem[]; error?: string } = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as { results?: SearchAddressItem[]; error?: string }) : {};
-      } catch {
-        data = {};
-      }
-      if (!res.ok) {
-        setMessage({ type: 'err', text: data.error || 'Gagal mencari alamat.' });
-        return;
-      }
-      const list = data.results ?? [];
+      const list = await searchGeocodeAddress(q);
       setSearchResults(list);
       if (list.length === 0) {
         setMessage({ type: 'err', text: 'Alamat tidak ditemukan. Coba kata kunci jalan/kota yang lebih umum.' });
       }
-    } catch {
-      setMessage({ type: 'err', text: 'Gagal menghubungi layanan pencarian alamat.' });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghubungi layanan pencarian alamat.',
+      });
     } finally {
       setSearchingAddress(false);
     }

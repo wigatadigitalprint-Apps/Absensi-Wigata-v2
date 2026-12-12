@@ -224,6 +224,19 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isSameWibDate(ts, dateKey) {
+      let wib = ts + duration.value(7, 'h');
+      let y = string(wib.year());
+      let m = wib.month() < 10 ? ('0' + string(wib.month())) : string(wib.month());
+      let d = wib.day() < 10 ? ('0' + string(wib.day())) : string(wib.day());
+      return dateKey == (y + '-' + m + '-' + d);
+    }
+
+    function isStoreQrEnabled() {
+      return exists(/databases/$(database)/documents/storeSettings/main)
+        && get(/databases/$(database)/documents/storeSettings/main).data.qrEnabled == true;
+    }
+
     // 3. Attendance Collection
     match /attendance/{attendanceId} {
       allow get: if isValidAttendanceDocId(attendanceId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
@@ -237,6 +250,8 @@ service cloud.firestore {
           isAdmin() ||
           (
             isActiveEmployee()
+            && isStoreQrEnabled()
+            && isSameWibDate(request.time, incoming().dateKey)
             && incoming().userId == request.auth.uid
             && attendanceId == (request.auth.uid + '_' + incoming().dateKey)
             && incoming().checkOutAt == null
@@ -257,6 +272,8 @@ service cloud.firestore {
           isAdmin() ||
           (
             isActiveEmployee()
+            && isStoreQrEnabled()
+            && isSameWibDate(request.time, existing().dateKey)
             && existing().userId == request.auth.uid
             && existing().checkOutAt == null
             && incoming().checkOutAt == request.time

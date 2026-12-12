@@ -27,6 +27,7 @@ import { StoreSettingsView } from '../components/admin/StoreSettingsView';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useAuth } from '../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { fetchAuthoritativeJakartaClock } from '../lib/serverClock';
 import { getJakartaDateKey } from '../lib/utils';
 import type { AttendanceRecord, LeaveRequest, StoreSettings, UserProfile } from '../types';
 
@@ -45,11 +46,8 @@ export const AdminDashboard: React.FC = () => {
 
   // Sync authoritative server dateKey
   useEffect(() => {
-    fetch('/api/server-time')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { dateKey?: string } | null) => {
-        if (data?.dateKey) setTodayKey(data.dateKey);
-      })
+    fetchAuthoritativeJakartaClock()
+      .then((clock) => setTodayKey(clock.dateKey))
       .catch(() => {});
   }, []);
 

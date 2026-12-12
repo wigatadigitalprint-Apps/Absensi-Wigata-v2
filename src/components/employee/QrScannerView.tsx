@@ -14,10 +14,13 @@ import {
   Flashlight,
   ScanLine,
 } from 'lucide-react';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { getBestEffortPosition, type GeoFix } from '../../lib/geolocation';
-import { haversineDistanceMeters } from '../../lib/utils';
-import type { AttendanceRecord, StoreSettings } from '../../types';
+import { fetchAuthoritativeJakartaClock, parseTimeToSeconds } from '../../lib/serverClock';
+import { haversineDistanceMeters, parseFriendlyError, sha256Hex } from '../../lib/utils';
+import type { AttendanceRecord, StoreSettings, UserProfile } from '../../types';
 
 interface QrScannerViewProps {
   todayAttendance: AttendanceRecord | null;
@@ -224,6 +227,202 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     };
   }, [stopCamera]);
 
+  const submitAttendanceViaFirestore = useCallback(
+    async (
+      uid: string,
+      cleanPayload: string,
+      freshCoords: GeoFix
+    ): Promise<{ ok: boolean; text: string }> => {
+      let userSnap;
+      try {
+        userSnap = await getDoc(doc(db, 'users', uid));
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+        } catch (wrapped) {
+          return { ok: false, text: parseFriendlyError(wrapped) };
+        }
+      }
+      if (!userSnap || !userSnap.exists()) {
+        return {
+          ok: false,
+          text: 'Akun Anda belum terdaftar sebagai karyawan Wigata Digitalprint. Hubungi Admin.',
+        };
+      }
+      const userDoc = userSnap.data() as UserProfile;
+      if (userDoc.isActive !== true) {
+        return {
+          ok: false,
+          text: 'Akun karyawan Anda sedang dinonaktifkan. Hubungi Admin.',
+        };
+      }
+
+      let settingsSnap;
+      try {
+        settingsSnap = await getDoc(doc(db, 'storeSettings', 'main'));
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.GET, 'storeSettings/main');
+        } catch (wrapped) {
+          return { ok: false, text: parseFriendlyError(wrapped) };
+        }
+      }
+      if (!settingsSnap || !settingsSnap.exists()) {
+        return {
+          ok: false,
+          text: 'Pengaturan toko & QR belum dikonfigurasi oleh Admin.',
+        };
+      }
+      const settings = settingsSnap.data() as StoreSettings;
+      if (settings.qrEnabled !== true) {
+        return {
+          ok: false,
+          text: 'QR Code absensi toko saat ini sedang dinonaktifkan oleh Admin.',
+        };
+      }
+      if (!settings.activeQrHash) {
+        return {
+          ok: false,
+          text: 'QR Code toko belum dibuat oleh Admin.',
+        };
+      }
+
+      const incomingHash = await sha256Hex(cleanPayload);
+      if (incomingHash.toLowerCase() !== settings.activeQrHash.trim().toLowerCase()) {
+        return {
+          ok: false,
+          text: 'QR Code tidak valid atau sudah diganti. Gunakan QR resmi toko Wigata Digitalprint.',
+        };
+      }
+
+      const storeLat = Number(settings.latitude);
+      const storeLng = Number(settings.longitude);
+      if (!Number.isFinite(storeLat) || !Number.isFinite(storeLng)) {
+        return {
+          ok: false,
+          text: 'Koordinat lokasi toko belum diatur dengan valid oleh Admin.',
+        };
+      }
+      const radiusMeters = Number(settings.radiusMeters) || 100;
+      const distanceMeters = haversineDistanceMeters(
+        freshCoords.lat,
+        freshCoords.lng,
+        storeLat,
+        storeLng
+      );
+      if (distanceMeters > radiusMeters) {
+        const accuracyHint =
+          freshCoords.accuracy > 80
+            ? ` (akurasi GPS HP Anda saat ini ±${freshCoords.accuracy}m — sinyal lemah. Aktifkan 'Akurasi Lokasi' di Pengaturan Lokasi HP atau dekati pintu toko lalu coba lagi)`
+            : '';
+        return {
+          ok: false,
+          text: `Lokasi Anda berjarak ${distanceMeters} meter dari toko (batas maksimal ${radiusMeters} meter)${accuracyHint}. Pastikan Anda berada di area Wigata Digitalprint.`,
+        };
+      }
+
+      const clock = await fetchAuthoritativeJakartaClock();
+      const workStartStr = settings.workStartTime || '08:30';
+      const workEndStr = settings.workEndTime || '17:00';
+      const startSeconds = parseTimeToSeconds(workStartStr, 8, 30);
+      const endSeconds = parseTimeToSeconds(workEndStr, 17, 0);
+
+      const attendanceDocId = `${uid}_${clock.dateKey}`;
+      const attendanceRef = doc(db, 'attendance', attendanceDocId);
+
+      let existingSnap;
+      try {
+        existingSnap = await getDoc(attendanceRef);
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.GET, `attendance/${attendanceDocId}`);
+        } catch (wrapped) {
+          return { ok: false, text: parseFriendlyError(wrapped) };
+        }
+      }
+
+      if (!existingSnap || !existingSnap.exists()) {
+        const isLate = clock.totalSeconds > startSeconds;
+        const lateMinutes = isLate
+          ? Math.max(1, Math.ceil((clock.totalSeconds - startSeconds) / 60))
+          : 0;
+        const status: 'hadir' | 'terlambat' = isLate ? 'terlambat' : 'hadir';
+
+        try {
+          await setDoc(attendanceRef, {
+            id: attendanceDocId,
+            userId: uid,
+            userName: String(userDoc.name || 'Karyawan').slice(0, 100),
+            employeeCode: String(userDoc.employeeCode || '-').slice(0, 30),
+            dateKey: clock.dateKey,
+            checkInAt: serverTimestamp(),
+            checkInTimeWib: clock.timeWib,
+            checkInLat: freshCoords.lat,
+            checkInLng: freshCoords.lng,
+            checkInDistanceMeters: distanceMeters,
+            status,
+            lateMinutes,
+            checkOutAt: null,
+            checkOutTimeWib: null,
+            checkOutLat: null,
+            checkOutLng: null,
+            checkOutDistanceMeters: null,
+            notes: '',
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.CREATE, `attendance/${attendanceDocId}`);
+          } catch (wrapped) {
+            return { ok: false, text: parseFriendlyError(wrapped) };
+          }
+        }
+
+        return {
+          ok: true,
+          text:
+            status === 'terlambat'
+              ? `Absen Masuk tercatat pukul ${clock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
+              : `Absen Masuk berhasil tercatat tepat waktu pukul ${clock.timeWib} WIB.`,
+        };
+      }
+
+      const existingData = existingSnap.data() as AttendanceRecord;
+      if (existingData.checkOutAt !== null && existingData.checkOutAt !== undefined) {
+        return {
+          ok: false,
+          text: `Anda sudah mencatat Absen Masuk dan Absen Pulang untuk tanggal ${clock.dateKey}.`,
+        };
+      }
+
+      try {
+        await updateDoc(attendanceRef, {
+          checkOutAt: serverTimestamp(),
+          checkOutTimeWib: clock.timeWib,
+          checkOutLat: freshCoords.lat,
+          checkOutLng: freshCoords.lng,
+          checkOutDistanceMeters: distanceMeters,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, `attendance/${attendanceDocId}`);
+        } catch (wrapped) {
+          return { ok: false, text: parseFriendlyError(wrapped) };
+        }
+      }
+
+      const earlyLeave = clock.totalSeconds < endSeconds;
+      return {
+        ok: true,
+        text: earlyLeave
+          ? `Absen Pulang tercatat pukul ${clock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
+          : `Absen Pulang berhasil tercatat pukul ${clock.timeWib} WIB. Terima kasih atas kerja keras Anda hari ini!`,
+      };
+    },
+    []
+  );
+
   const submitScannedQr = useCallback(
     async (qrPayload: string) => {
       const cleanPayload = qrPayload.trim();
@@ -248,59 +447,70 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             : '';
         const scanUrl = `${origin}/api/attendance/scan`;
 
-        const res = await fetch(scanUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            qrPayload: cleanPayload,
-            latitude: freshCoords.lat,
-            longitude: freshCoords.lng,
-            accuracy: freshCoords.accuracy,
-          }),
-        });
+        let backendResultHandled = false;
+        try {
+          const res = await fetch(scanUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              qrPayload: cleanPayload,
+              latitude: freshCoords.lat,
+              longitude: freshCoords.lng,
+              accuracy: freshCoords.accuracy,
+            }),
+          });
 
-        const rawText = await res.text();
-        let data: ScanApiResponse = {};
-        if (rawText) {
-          try {
-            data = JSON.parse(rawText) as ScanApiResponse;
-          } catch {
-            setResult({
-              ok: false,
-              text: `Respon server tidak valid (HTTP ${res.status}). Pastikan Anda membuka aplikasi langsung di Chrome/Safari dan muat ulang halaman.`,
-            });
-            return;
+          const contentType = res.headers.get('content-type') || '';
+          const rawText = await res.text();
+          const isJson = contentType.includes('application/json');
+
+          if (res.status !== 404 && isJson && rawText) {
+            const data = JSON.parse(rawText) as ScanApiResponse;
+            backendResultHandled = true;
+            if (!res.ok) {
+              setResult({
+                ok: false,
+                text:
+                  data.error ||
+                  `Validasi absensi gagal (HTTP ${res.status}). Pastikan Anda memindai QR resmi di area toko.`,
+              });
+            } else {
+              setResult({
+                ok: true,
+                text: data.message || 'Absensi berhasil tercatat pada server.',
+              });
+              onScanSuccess();
+            }
           }
+        } catch {
+          // Fall back to verified Firestore flow when backend endpoint is unavailable
         }
 
-        if (!res.ok) {
-          setResult({
-            ok: false,
-            text:
-              data.error ||
-              `Validasi absensi gagal (HTTP ${res.status}). Pastikan Anda memindai QR resmi di area toko.`,
-          });
-        } else {
-          setResult({
-            ok: true,
-            text: data.message || 'Absensi berhasil tercatat pada server.',
-          });
-          onScanSuccess();
+        if (!backendResultHandled) {
+          const firestoreResult = await submitAttendanceViaFirestore(
+            firebaseUser.uid,
+            cleanPayload,
+            freshCoords
+          );
+          setResult(firestoreResult);
+          if (firestoreResult.ok) {
+            onScanSuccess();
+          }
         }
       } catch (err) {
         setResult({
           ok: false,
-          text: translateUnexpectedError(err, 'Gagal menghubungi server verifikasi absensi.'),
+          text: translateUnexpectedError(err, 'Gagal memproses verifikasi absensi.'),
         });
       } finally {
         setSubmitting(false);
         processingRef.current = false;
       }
     },
-    [firebaseUser, onScanSuccess, requestGps, stopCamera]
+    [firebaseUser, onScanSuccess, requestGps, stopCamera, submitAttendanceViaFirestore]
   );
 
   const openCameraStream = async (targetFacing: 'environment' | 'user', explicitDeviceId?: string) => {

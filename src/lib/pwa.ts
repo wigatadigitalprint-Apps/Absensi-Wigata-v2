@@ -81,6 +81,17 @@ export function initPWA(): void {
   }
 
   try {
+    const hadController = Boolean(navigator.serviceWorker?.controller);
+    let reloading = false;
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hadController && !reloading) {
+          reloading = true;
+          window.location.reload();
+        }
+      });
+    }
+
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {

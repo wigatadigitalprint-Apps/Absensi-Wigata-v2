@@ -2,11 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock, Mail, MapPin, QrCode, Clock, ShieldCheck, AlertCircle } from 'lucide-react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useAuth } from '../context/AuthContext';
+import { fetchAuthoritativeJakartaClock } from '../lib/serverClock';
 
 interface ServerClockResponse {
   dateKey: string;
   timeWib: string;
-  timezone: string;
 }
 
 export const LoginPage: React.FC = () => {
@@ -21,10 +21,9 @@ export const LoginPage: React.FC = () => {
     let active = true;
     const syncTime = async () => {
       try {
-        const res = await fetch('/api/server-time');
-        if (res.ok && active) {
-          const data = (await res.json()) as ServerClockResponse;
-          setServerTime(data);
+        const clock = await fetchAuthoritativeJakartaClock();
+        if (active) {
+          setServerTime({ dateKey: clock.dateKey, timeWib: clock.timeWib });
         }
       } catch {
         // Silent fallback if offline
