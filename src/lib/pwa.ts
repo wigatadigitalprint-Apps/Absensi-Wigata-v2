@@ -81,11 +81,17 @@ export function initPWA(): void {
   }
 
   try {
-    registerSW({
+    const updateSW = registerSW({
       immediate: true,
-      onRegisteredSW() {
+      onNeedRefresh() {
+        void updateSW(true);
+      },
+      onRegisteredSW(_swUrl, registration) {
         state = { ...state, swReady: true };
         notify();
+        if (registration) {
+          void registration.update().catch(() => {});
+        }
       },
     });
   } catch {

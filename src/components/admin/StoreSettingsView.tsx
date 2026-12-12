@@ -66,7 +66,8 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           `/api/geocode/reverse?lat=${encodeURIComponent(fix.lat)}&lng=${encodeURIComponent(fix.lng)}`
         );
         if (res.ok) {
-          const data = (await res.json()) as { address?: string };
+          const text = await res.text();
+          const data = text ? (JSON.parse(text) as { address?: string }) : {};
           if (data.address) {
             resolvedAddress = data.address;
             setAddress(data.address);
@@ -103,7 +104,13 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     setSearchResults([]);
     try {
       const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
-      const data = (await res.json()) as { results?: SearchAddressItem[]; error?: string };
+      const rawText = await res.text();
+      let data: { results?: SearchAddressItem[]; error?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as { results?: SearchAddressItem[]; error?: string }) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
         setMessage({ type: 'err', text: data.error || 'Gagal mencari alamat.' });
         return;

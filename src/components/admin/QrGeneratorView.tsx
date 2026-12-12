@@ -32,8 +32,8 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
         const secretData = snap.data() as StoreQrSecret;
         setQrSecret(secretData);
         const url = await QRCode.toDataURL(secretData.activeQrToken, {
-          width: 600,
-          margin: 2,
+          width: 640,
+          margin: 4,
           color: { dark: '#0B1F3A', light: '#FFFFFF' },
           errorCorrectionLevel: 'H',
         });

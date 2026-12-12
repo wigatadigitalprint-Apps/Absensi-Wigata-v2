@@ -66,19 +66,24 @@ function getJakartaClock(date: Date = new Date()) {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false,
+    hourCycle: 'h23',
   });
   const parts = formatter.formatToParts(date);
   const map: Record<string, string> = {};
   for (const p of parts) {
     if (p.type !== 'literal') map[p.type] = p.value;
   }
-  const hour = map.hour === '24' ? '00' : map.hour;
-  const dateKey = `${map.year}-${map.month}-${map.day}`;
-  const timeWib = `${hour}:${map.minute}:${map.second}`;
+  const rawHour = map.hour === '24' ? '00' : (map.hour || '00');
+  const hour = rawHour.padStart(2, '0');
+  const minute = (map.minute || '00').padStart(2, '0');
+  const second = (map.second || '00').padStart(2, '0');
+  const month = (map.month || '01').padStart(2, '0');
+  const day = (map.day || '01').padStart(2, '0');
+  const dateKey = `${map.year}-${month}-${day}`;
+  const timeWib = `${hour}:${minute}:${second}`;
   const hourNum = Number(hour);
-  const minuteNum = Number(map.minute);
-  const secondNum = Number(map.second);
+  const minuteNum = Number(minute);
+  const secondNum = Number(second);
   return {
     dateKey,
     timeWib,
@@ -324,6 +329,12 @@ async function startServer() {
       // 4. Validate GPS radius on server
       const storeLat = Number(settingsDoc.latitude);
       const storeLng = Number(settingsDoc.longitude);
+      if (!Number.isFinite(storeLat) || !Number.isFinite(storeLng)) {
+        res.status(400).json({
+          error: 'Koordinat lokasi toko belum diatur dengan valid oleh Admin.',
+        });
+        return;
+      }
       const radiusMeters = Number(settingsDoc.radiusMeters) || 100;
       const distanceMeters = Math.round(haversineDistanceMeters(latitude, longitude, storeLat, storeLng));
 
