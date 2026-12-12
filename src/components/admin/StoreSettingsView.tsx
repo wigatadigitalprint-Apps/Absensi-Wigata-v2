@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Crosshair, Save, Clock, MapPin, Search } from 'lucide-react';
+import { Crosshair, Save, Clock, MapPin, Search, ExternalLink, Link2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { getBestEffortPosition } from '../../lib/geolocation';
+import { getBestEffortPosition, parseGoogleMapsCoordinates } from '../../lib/geolocation';
 import { generateStoreQrToken, parseFriendlyError, sha256Hex } from '../../lib/utils';
 import type { StoreSettings } from '../../types';
 
@@ -32,10 +32,12 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   const [workEndTime, setWorkEndTime] = useState(storeSettings?.workEndTime ?? '17:00');
 
   const [addressQuery, setAddressQuery] = useState('');
+  const [mapsLinkInput, setMapsLinkInput] = useState('');
   const [searchingAddress, setSearchingAddress] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchAddressItem[]>([]);
 
   const [locating, setLocating] = useState(false);
+  const [liveAccuracy, setLiveAccuracy] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -51,37 +53,54 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     }
   }, [storeSettings]);
 
+  const reverseLookupAddress = async (lat: number, lng: number): Promise<string> => {
+    try {
+      const res = await fetch(
+        `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
+      );
+      if (res.ok) {
+        const text = await res.text();
+        const data = text ? (JSON.parse(text) as { address?: string }) : {};
+        if (data.address) {
+          setAddress(data.address);
+          return data.address;
+        }
+      }
+    } catch {
+      // Keep manual address editable if reverse lookup fails
+    }
+    return '';
+  };
+
   const handleUseCurrentGps = async () => {
     setLocating(true);
+    setLiveAccuracy(null);
     setMessage(null);
     try {
-      const fix = await getBestEffortPosition();
+      const fix = await getBestEffortPosition({
+        targetAccuracyMeters: 20,
+        timeoutMs: 12000,
+        onProgress: (progressFix) => {
+          setLiveAccuracy(progressFix.accuracy);
+          setLatitude(progressFix.lat.toFixed(6));
+          setLongitude(progressFix.lng.toFixed(6));
+        },
+      });
+      setLiveAccuracy(fix.accuracy);
       setLatitude(fix.lat.toFixed(6));
       setLongitude(fix.lng.toFixed(6));
 
-      // Auto-fill street address via server reverse geocoding
-      let resolvedAddress = '';
-      try {
-        const res = await fetch(
-          `/api/geocode/reverse?lat=${encodeURIComponent(fix.lat)}&lng=${encodeURIComponent(fix.lng)}`
-        );
-        if (res.ok) {
-          const text = await res.text();
-          const data = text ? (JSON.parse(text) as { address?: string }) : {};
-          if (data.address) {
-            resolvedAddress = data.address;
-            setAddress(data.address);
-          }
-        }
-      } catch {
-        // Keep manual address editable if reverse lookup fails
-      }
+      const resolvedAddress = await reverseLookupAddress(fix.lat, fix.lng);
+      const lowAccuracyWarning =
+        fix.accuracy > 80
+          ? ` Perhatian: akurasi saat ini ±${fix.accuracy}m (sinyal GPS lemah di dalam ruangan). Untuk titik paling tepat, buka di dekat pintu atau tempel link Google Maps toko.`
+          : '';
 
       setMessage({
-        type: 'ok',
+        type: fix.accuracy > 150 ? 'err' : 'ok',
         text: resolvedAddress
-          ? `Lokasi & alamat GPS berhasil diambil (${fix.source === 'gps' ? 'GPS' : 'Wi-Fi/Jaringan'}, akurasi ±${fix.accuracy}m). Klik Simpan Pengaturan.`
-          : `Koordinat GPS berhasil diambil (akurasi ±${fix.accuracy}m). Lengkapi alamat jika perlu, lalu klik Simpan Pengaturan.`,
+          ? `Lokasi & alamat diambil (${fix.source === 'gps' ? 'GPS Satelit' : 'Jaringan'}, akurasi ±${fix.accuracy}m).${lowAccuracyWarning} Klik Simpan Pengaturan.`
+          : `Koordinat diambil (akurasi ±${fix.accuracy}m).${lowAccuracyWarning} Lengkapi alamat lalu klik Simpan Pengaturan.`,
       });
     } catch (err) {
       setMessage({
@@ -91,6 +110,28 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     } finally {
       setLocating(false);
     }
+  };
+
+  const handleApplyMapsLink = async () => {
+    const parsed = parseGoogleMapsCoordinates(mapsLinkInput);
+    if (!parsed) {
+      setMessage({
+        type: 'err',
+        text: 'Format koordinat/link Google Maps tidak terbaca. Tempel link Google Maps lengkap atau ketik langsung misal: -6.200000, 106.816666',
+      });
+      return;
+    }
+    setLatitude(parsed.lat.toFixed(6));
+    setLongitude(parsed.lng.toFixed(6));
+    setLiveAccuracy(null);
+    setMapsLinkInput('');
+    const resolved = await reverseLookupAddress(parsed.lat, parsed.lng);
+    setMessage({
+      type: 'ok',
+      text: resolved
+        ? `Titik koordinat & alamat berhasil diterapkan dari Google Maps (${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}). Periksa peta di bawah lalu klik Simpan Pengaturan.`
+        : `Koordinat berhasil diterapkan (${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}). Klik Simpan Pengaturan.`,
+    });
   };
 
   const handleSearchAddress = async () => {
@@ -131,10 +172,11 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     setAddress(item.address);
     setLatitude(item.latitude.toFixed(6));
     setLongitude(item.longitude.toFixed(6));
+    setLiveAccuracy(null);
     setSearchResults([]);
     setMessage({
       type: 'ok',
-      text: 'Alamat dan koordinat dipilih. Periksa kembali lalu klik Simpan Pengaturan.',
+      text: 'Alamat dan koordinat dipilih. Periksa titik pada peta lalu klik Simpan Pengaturan.',
     });
   };
 
@@ -213,12 +255,34 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     }
   };
 
+  const parsedLat = Number(latitude);
+  const parsedLng = Number(longitude);
+  const hasValidPreviewCoords =
+    Number.isFinite(parsedLat) &&
+    Number.isFinite(parsedLng) &&
+    parsedLat >= -90 &&
+    parsedLat <= 90 &&
+    parsedLng >= -180 &&
+    parsedLng <= 180;
+
+  const osmDelta = 0.0022;
+  const osmEmbedUrl = hasValidPreviewCoords
+    ? `https://www.openstreetmap.org/export/embed.html?bbox=${(parsedLng - osmDelta).toFixed(6)}%2C${(
+        parsedLat - osmDelta
+      ).toFixed(6)}%2C${(parsedLng + osmDelta).toFixed(6)}%2C${(parsedLat + osmDelta).toFixed(
+        6
+      )}&layer=mapnik&marker=${parsedLat.toFixed(6)}%2C${parsedLng.toFixed(6)}`
+    : '';
+  const googleMapsUrl = hasValidPreviewCoords
+    ? `https://www.google.com/maps?q=${parsedLat.toFixed(6)},${parsedLng.toFixed(6)}`
+    : '#';
+
   return (
     <div className="space-y-6">
       <div className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h2 className="text-lg font-bold text-slate-900">Pengaturan Toko, Alamat GPS & Jam Kerja</h2>
+        <h2 className="text-lg font-bold text-slate-900">Pengaturan Toko, Alamat GPS &amp; Jam Kerja</h2>
         <p className="text-xs text-slate-500">
-          Seluruh validasi absensi server menggunakan koordinat, radius, dan jam kerja WIB dari konfigurasi ini.
+          Pastikan titik koordinat berada tepat di gedung toko Wigata Digitalprint agar validasi radius GPS karyawan akurat.
         </p>
       </div>
 
@@ -240,7 +304,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
             <div className="flex items-center gap-2 text-[#0B1F3A]">
               <MapPin className="h-5 w-5 text-red-600" />
-              <h3 className="text-base font-bold">Lokasi Toko & Radius GPS</h3>
+              <h3 className="text-base font-bold">Lokasi Toko &amp; Radius GPS</h3>
             </div>
             <button
               type="button"
@@ -249,56 +313,87 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056] disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Crosshair className="h-4 w-4" />
-              <span>{locating ? 'Mengambil GPS...' : 'Ambil Lokasi & Alamat GPS'}</span>
+              <span>
+                {locating
+                  ? liveAccuracy !== null
+                    ? `Mengunci GPS (±${liveAccuracy}m)...`
+                    : 'Mengunci GPS Akurat...'
+                  : 'Ambil GPS Akurat Sekarang'}
+              </span>
             </button>
           </div>
 
-          {/* Address Search Helper */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <label className="block text-xs font-semibold text-slate-700">
-              Cari Alamat Toko Otomatis (opsional jika tidak sedang di lokasi toko)
-            </label>
-            <div className="mt-1.5 flex gap-2">
-              <input
-                type="text"
-                value={addressQuery}
-                onChange={(e) => setAddressQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleSearchAddress();
-                  }
-                }}
-                placeholder="Ketik nama jalan / kecamatan / kota..."
-                className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={searchingAddress}
-                onClick={handleSearchAddress}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span>{searchingAddress ? 'Mencari...' : 'Cari'}</span>
-              </button>
-            </div>
-            {searchResults.length > 0 && (
-              <div className="mt-2 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
-                {searchResults.map((item, idx) => (
-                  <button
-                    key={`${item.latitude}-${item.longitude}-${idx}`}
-                    type="button"
-                    onClick={() => handleSelectAddress(item)}
-                    className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
-                  >
-                    <p className="font-medium text-slate-900">{item.address}</p>
-                    <p className="font-mono text-[11px] text-slate-500">
-                      {item.latitude.toFixed(6)}, {item.longitude.toFixed(6)}
-                    </p>
-                  </button>
-                ))}
+          {/* Paste Google Maps Link / Coordinate Helper */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700">
+                Tempel Link Google Maps atau Koordinat (Paling Akurat)
+              </label>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  type="text"
+                  value={mapsLinkInput}
+                  onChange={(e) => setMapsLinkInput(e.target.value)}
+                  placeholder="https://www.google.com/maps/@-6.200,106.816,19z atau -6.200, 106.816"
+                  className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleApplyMapsLink}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  <span>Terapkan</span>
+                </button>
               </div>
-            )}
+            </div>
+
+            <div className="border-t border-slate-200 pt-2.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Atau Cari Nama Jalan / Alamat Toko
+              </label>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  type="text"
+                  value={addressQuery}
+                  onChange={(e) => setAddressQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSearchAddress();
+                    }
+                  }}
+                  placeholder="Ketik nama jalan / kecamatan / kota..."
+                  className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={searchingAddress}
+                  onClick={handleSearchAddress}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span>{searchingAddress ? 'Mencari...' : 'Cari'}</span>
+                </button>
+              </div>
+              {searchResults.length > 0 && (
+                <div className="mt-2 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+                  {searchResults.map((item, idx) => (
+                    <button
+                      key={`${item.latitude}-${item.longitude}-${idx}`}
+                      type="button"
+                      onClick={() => handleSelectAddress(item)}
+                      className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+                    >
+                      <p className="font-medium text-slate-900">{item.address}</p>
+                      <p className="font-mono text-[11px] text-slate-500">
+                        {item.latitude.toFixed(6)}, {item.longitude.toFixed(6)}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -360,10 +455,36 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
               />
               <p className="mt-1 text-xs text-slate-500">
-                Rekomendasi toko percetakan: 50 – 150 meter dari titik kasir/printer utama.
+                Rekomendasi toko percetakan dalam ruangan: 75 – 150 meter dari titik kasir/printer utama.
               </p>
             </div>
           </div>
+
+          {/* Visual Pin Map Verification */}
+          {hasValidPreviewCoords && (
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
+              <div className="flex items-center justify-between border-b border-slate-200 bg-white px-3.5 py-2 text-xs">
+                <span className="font-semibold text-slate-700">
+                  Pratinjau Titik Peta ({parsedLat.toFixed(5)}, {parsedLng.toFixed(5)})
+                </span>
+                <a
+                  href={googleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#0B1F3A] hover:underline"
+                >
+                  <span>Cek di Google Maps</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+              <iframe
+                title="Pratinjau Peta Toko Wigata Digitalprint"
+                src={osmEmbedUrl}
+                className="h-48 w-full border-0"
+                loading="lazy"
+              />
+            </div>
+          )}
         </div>
 
         {/* Work Hours Card */}
@@ -399,8 +520,13 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
               />
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
-              Zona waktu dikunci pada <strong>Asia/Jakarta (WIB)</strong> di server backend untuk mencegah manipulasi jam perangkat.
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600 space-y-1.5">
+              <p>
+                Zona waktu dikunci pada <strong>Asia/Jakarta (WIB)</strong> di server backend untuk mencegah manipulasi jam perangkat.
+              </p>
+              <p>
+                Jika akurasi GPS HP di dalam toko kurang stabil, ambil koordinat di depan pintu toko lalu salin link titik dari Google Maps agar jarak karyawan terbaca tepat.
+              </p>
             </div>
           </div>
 

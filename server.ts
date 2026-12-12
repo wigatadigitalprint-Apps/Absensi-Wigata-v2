@@ -258,6 +258,9 @@ async function startServer() {
       const qrPayload = typeof body?.qrPayload === 'string' ? body.qrPayload.trim() : '';
       const latitude = typeof body?.latitude === 'number' ? body.latitude : Number.NaN;
       const longitude = typeof body?.longitude === 'number' ? body.longitude : Number.NaN;
+      const gpsAccuracy = typeof body?.accuracy === 'number' && Number.isFinite(body.accuracy)
+        ? Math.round(body.accuracy)
+        : null;
 
       if (!qrPayload || qrPayload.length > 256) {
         res.status(400).json({ error: 'Kode QR tidak valid atau kosong.' });
@@ -339,8 +342,12 @@ async function startServer() {
       const distanceMeters = Math.round(haversineDistanceMeters(latitude, longitude, storeLat, storeLng));
 
       if (distanceMeters > radiusMeters) {
+        const accuracyHint =
+          gpsAccuracy !== null && gpsAccuracy > 80
+            ? ` (akurasi GPS HP Anda saat ini ±${gpsAccuracy}m — sinyal lemah. Aktifkan 'Akurasi Lokasi' di Pengaturan Lokasi HP atau dekati pintu toko lalu coba lagi)`
+            : '';
         res.status(403).json({
-          error: `Lokasi Anda berjarak ${distanceMeters} meter dari toko (batas maksimal ${radiusMeters} meter). Pastikan Anda berada di area Wigata Digitalprint.`,
+          error: `Lokasi Anda berjarak ${distanceMeters} meter dari toko (batas maksimal ${radiusMeters} meter)${accuracyHint}. Pastikan Anda berada di area Wigata Digitalprint.`,
           distanceMeters,
           radiusMeters,
         });

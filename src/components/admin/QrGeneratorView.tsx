@@ -34,7 +34,7 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
         const url = await QRCode.toDataURL(secretData.activeQrToken, {
           width: 640,
           margin: 4,
-          color: { dark: '#0B1F3A', light: '#FFFFFF' },
+          color: { dark: '#000000', light: '#FFFFFF' },
           errorCorrectionLevel: 'H',
         });
         setQrDataUrl(url);
