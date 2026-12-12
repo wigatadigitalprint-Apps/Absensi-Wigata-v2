@@ -1,0 +1,384 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil karyawan dan admin Wigata Digitalprint beserta peran akses.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID pengguna.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nama lengkap karyawan atau admin.",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Email resmi untuk login.",
+          "maxLength": 150
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "employee"],
+          "description": "Peran akses pengguna."
+        },
+        "position": {
+          "type": "string",
+          "description": "Jabatan di toko percetakan.",
+          "maxLength": 80
+        },
+        "phone": {
+          "type": "string",
+          "description": "Nomor HP / WhatsApp karyawan.",
+          "maxLength": 30
+        },
+        "employeeCode": {
+          "type": "string",
+          "description": "Kode induk karyawan, misal WGD-001.",
+          "maxLength": 30
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Status aktif karyawan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan akun (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan terakhir (server timestamp)."
+        }
+      },
+      "required": [
+        "uid",
+        "name",
+        "email",
+        "role",
+        "position",
+        "phone",
+        "employeeCode",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Konfigurasi lokasi GPS, radius absensi, jam kerja WIB, dan status QR toko.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "latitude": {
+          "type": "number"
+        },
+        "longitude": {
+          "type": "number"
+        },
+        "radiusMeters": {
+          "type": "number"
+        },
+        "workStartTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "workEndTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "activeQrHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "qrEnabled": {
+          "type": "boolean"
+        },
+        "qrVersion": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "storeName",
+        "address",
+        "latitude",
+        "longitude",
+        "radiusMeters",
+        "workStartTime",
+        "workEndTime",
+        "timezone",
+        "activeQrHash",
+        "qrEnabled",
+        "qrVersion",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "StoreQrSecret": {
+      "title": "StoreQrSecret",
+      "description": "Token QR tetap toko Wigata Digitalprint (khusus Admin).",
+      "type": "object",
+      "properties": {
+        "activeQrToken": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "qrEnabled": {
+          "type": "boolean"
+        },
+        "qrLabel": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "qrVersion": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "activeQrToken",
+        "qrEnabled",
+        "qrLabel",
+        "qrVersion",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Catatan absensi harian karyawan (1 masuk & 1 pulang per hari dengan waktu server).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 150,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "employeeCode": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "checkInAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "checkInTimeWib": {
+          "type": "string",
+          "maxLength": 8,
+          "pattern": "^\\d{2}:\\d{2}:\\d{2}$"
+        },
+        "checkInLat": {
+          "type": "number"
+        },
+        "checkInLng": {
+          "type": "number"
+        },
+        "checkInDistanceMeters": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["hadir", "terlambat"]
+        },
+        "lateMinutes": {
+          "type": "number"
+        },
+        "checkOutAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "checkOutTimeWib": {
+          "type": ["string", "null"],
+          "maxLength": 8
+        },
+        "checkOutLat": {
+          "type": ["number", "null"]
+        },
+        "checkOutLng": {
+          "type": ["number", "null"]
+        },
+        "checkOutDistanceMeters": {
+          "type": ["number", "null"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "userName",
+        "employeeCode",
+        "dateKey",
+        "checkInAt",
+        "checkInTimeWib",
+        "checkInLat",
+        "checkInLng",
+        "checkInDistanceMeters",
+        "status",
+        "lateMinutes",
+        "checkOutAt",
+        "checkOutTimeWib",
+        "checkOutLat",
+        "checkOutLng",
+        "checkOutDistanceMeters",
+        "notes",
+        "updatedAt"
+      ]
+    },
+    "LeaveRequest": {
+      "title": "LeaveRequest",
+      "description": "Pengajuan izin, sakit, atau cuti karyawan.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "employeeCode": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "type": {
+          "type": "string",
+          "enum": ["izin", "sakit", "cuti"]
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "adminNote": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "reviewedBy": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "reviewedAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "userName",
+        "employeeCode",
+        "type",
+        "startDate",
+        "endDate",
+        "reason",
+        "status",
+        "adminNote",
+        "reviewedBy",
+        "reviewedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Data profil dan role Admin serta Karyawan."
+    },
+    "/storeSettings/main": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Pengaturan operasional toko (GPS, radius, jam kerja, hash QR aktif)."
+    },
+    "/storeSettings/qrSecret": {
+      "schema": { "$ref": "#/entities/StoreQrSecret" },
+      "description": "Token QR rahasia milik Admin untuk dicetak di toko."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Catatan absensi masuk & pulang harian (ID: {userId}_{YYYY-MM-DD})."
+    },
+    "/leaveRequests/{leaveId}": {
+      "schema": { "$ref": "#/entities/LeaveRequest" },
+      "description": "Pengajuan izin karyawan dan status persetujuan Admin."
+    }
+  }
+}

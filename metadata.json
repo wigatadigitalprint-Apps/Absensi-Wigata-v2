@@ -1,0 +1,6 @@
+{
+  "name": "ABSENSI WIGATA DIGITALPRINT",
+  "description": "Sistem Absensi Karyawan PWA Toko Percetakan Wigata Digitalprint dengan Validasi QR, GPS Radius, dan Waktu Server WIB.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

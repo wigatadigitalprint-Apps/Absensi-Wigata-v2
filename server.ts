@@ -1,0 +1,430 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express from 'express';
+import type { Request, Response } from 'express';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+
+dotenv.config();
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  firestoreDatabaseId?: string;
+}
+
+const firebaseConfig: FirebaseAppletConfig = JSON.parse(
+  fs.readFileSync(firebaseConfigPath, 'utf-8')
+);
+
+const adminApp = getApps().length
+  ? getApp()
+  : initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAuth(adminApp);
+
+const databaseId =
+  firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
+    ? firebaseConfig.firestoreDatabaseId
+    : '(default)';
+
+const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${databaseId}/documents`;
+
+interface FirestoreValue {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+  nullValue?: null;
+  timestampValue?: string;
+}
+
+function fromFirestoreFields(fields: Record<string, FirestoreValue> | undefined): Record<string, unknown> {
+  if (!fields) return {};
+  const result: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(fields)) {
+    if ('stringValue' in val) result[key] = val.stringValue;
+    else if ('integerValue' in val) result[key] = Number(val.integerValue);
+    else if ('doubleValue' in val) result[key] = Number(val.doubleValue);
+    else if ('booleanValue' in val) result[key] = Boolean(val.booleanValue);
+    else if ('nullValue' in val) result[key] = null;
+    else if ('timestampValue' in val) result[key] = val.timestampValue;
+  }
+  return result;
+}
+
+function getJakartaClock(date: Date = new Date()) {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hour = map.hour === '24' ? '00' : map.hour;
+  const dateKey = `${map.year}-${map.month}-${map.day}`;
+  const timeWib = `${hour}:${map.minute}:${map.second}`;
+  const hourNum = Number(hour);
+  const minuteNum = Number(map.minute);
+  const secondNum = Number(map.second);
+  return {
+    dateKey,
+    timeWib,
+    hourNum,
+    minuteNum,
+    secondNum,
+    totalSeconds: hourNum * 3600 + minuteNum * 60 + secondNum,
+    serverIso: date.toISOString(),
+    epochMs: date.getTime(),
+  };
+}
+
+function haversineDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function parseTimeToSeconds(hhmm: string, fallbackHour: number, fallbackMinute: number): number {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm);
+  if (!match) return fallbackHour * 3600 + fallbackMinute * 60;
+  return Number(match[1]) * 3600 + Number(match[2]) * 60;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const normalizedA = a.trim().toLowerCase();
+  const normalizedB = b.trim().toLowerCase();
+  if (normalizedA.length !== normalizedB.length || normalizedA.length === 0) return false;
+  return crypto.timingSafeEqual(Buffer.from(normalizedA, 'utf8'), Buffer.from(normalizedB, 'utf8'));
+}
+
+async function fetchFirestoreDoc(docPath: string, idToken: string) {
+  const res = await fetch(`${FIRESTORE_BASE}/${docPath}`, {
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Firestore read failed (${res.status}): ${errText}`);
+  }
+  const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+  return fromFirestoreFields(json.fields);
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/server-time', (_req: Request, res: Response) => {
+    const clock = getJakartaClock();
+    res.json({
+      dateKey: clock.dateKey,
+      timeWib: clock.timeWib,
+      timezone: 'Asia/Jakarta',
+      serverIso: clock.serverIso,
+      epochMs: clock.epochMs,
+    });
+  });
+
+  app.post('/api/attendance/scan', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Sesi login tidak valid. Silakan login ulang.' });
+        return;
+      }
+      const idToken = authHeader.slice('Bearer '.length).trim();
+      if (!idToken) {
+        res.status(401).json({ error: 'Token autentikasi kosong.' });
+        return;
+      }
+
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      const uid = decoded.uid;
+
+      const body = req.body as Record<string, unknown>;
+      const qrPayload = typeof body?.qrPayload === 'string' ? body.qrPayload.trim() : '';
+      const latitude = typeof body?.latitude === 'number' ? body.latitude : Number.NaN;
+      const longitude = typeof body?.longitude === 'number' ? body.longitude : Number.NaN;
+
+      if (!qrPayload || qrPayload.length > 256) {
+        res.status(400).json({ error: 'Kode QR tidak valid atau kosong.' });
+        return;
+      }
+      if (
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180
+      ) {
+        res.status(400).json({ error: 'Koordinat GPS tidak valid. Aktifkan lokasi perangkat Anda.' });
+        return;
+      }
+
+      // 1. Fetch verified user profile from Firestore (never trust client role/name)
+      const userDoc = await fetchFirestoreDoc(`users/${uid}`, idToken);
+      if (!userDoc) {
+        res.status(403).json({
+          error: 'Akun Anda belum terdaftar sebagai karyawan Wigata Digitalprint. Hubungi Admin.',
+        });
+        return;
+      }
+      if (userDoc.isActive !== true) {
+        res.status(403).json({
+          error: 'Akun karyawan Anda sedang dinonaktifkan. Hubungi Admin.',
+        });
+        return;
+      }
+
+      const userName = String(userDoc.name || 'Karyawan').slice(0, 100);
+      const employeeCode = String(userDoc.employeeCode || '-').slice(0, 30);
+
+      // 2. Fetch store settings from Firestore
+      const settingsDoc = await fetchFirestoreDoc('storeSettings/main', idToken);
+      if (!settingsDoc) {
+        res.status(400).json({
+          error: 'Pengaturan toko & QR belum dikonfigurasi oleh Admin.',
+        });
+        return;
+      }
+
+      if (settingsDoc.qrEnabled !== true) {
+        res.status(403).json({
+          error: 'QR Code absensi toko saat ini sedang dinonaktifkan oleh Admin.',
+        });
+        return;
+      }
+
+      const activeQrHash = typeof settingsDoc.activeQrHash === 'string' ? settingsDoc.activeQrHash : '';
+      if (!activeQrHash) {
+        res.status(403).json({
+          error: 'QR Code toko belum dibuat oleh Admin.',
+        });
+        return;
+      }
+
+      // 3. Validate QR payload against SHA-256 hash stored in Firestore
+      const incomingHash = crypto.createHash('sha256').update(qrPayload).digest('hex');
+      if (!timingSafeHexEqual(incomingHash, activeQrHash)) {
+        res.status(403).json({
+          error: 'QR Code tidak valid atau sudah diganti. Gunakan QR resmi toko Wigata Digitalprint.',
+        });
+        return;
+      }
+
+      // 4. Validate GPS radius on server
+      const storeLat = Number(settingsDoc.latitude);
+      const storeLng = Number(settingsDoc.longitude);
+      const radiusMeters = Number(settingsDoc.radiusMeters) || 100;
+      const distanceMeters = Math.round(haversineDistanceMeters(latitude, longitude, storeLat, storeLng));
+
+      if (distanceMeters > radiusMeters) {
+        res.status(403).json({
+          error: `Lokasi Anda berjarak ${distanceMeters} meter dari toko (batas maksimal ${radiusMeters} meter). Pastikan Anda berada di area Wigata Digitalprint.`,
+          distanceMeters,
+          radiusMeters,
+        });
+        return;
+      }
+
+      // 5. Authoritative server clock in Asia/Jakarta
+      const clock = getJakartaClock();
+      const workStartStr = typeof settingsDoc.workStartTime === 'string' ? settingsDoc.workStartTime : '08:30';
+      const workEndStr = typeof settingsDoc.workEndTime === 'string' ? settingsDoc.workEndTime : '17:00';
+      const startSeconds = parseTimeToSeconds(workStartStr, 8, 30);
+      const endSeconds = parseTimeToSeconds(workEndStr, 17, 0);
+
+      const attendanceDocId = `${uid}_${clock.dateKey}`;
+      const existingAttendance = await fetchFirestoreDoc(`attendance/${attendanceDocId}`, idToken);
+
+      const docResourceName = `projects/${firebaseConfig.projectId}/databases/${databaseId}/documents/attendance/${attendanceDocId}`;
+
+      if (!existingAttendance) {
+        // First scan of the day -> ABSEN MASUK
+        const isLate = clock.totalSeconds > startSeconds;
+        const lateMinutes = isLate
+          ? Math.max(1, Math.ceil((clock.totalSeconds - startSeconds) / 60))
+          : 0;
+        const status = isLate ? 'terlambat' : 'hadir';
+
+        const commitBody = {
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: docResourceName,
+                fields: {
+                  id: { stringValue: attendanceDocId },
+                  userId: { stringValue: uid },
+                  userName: { stringValue: userName },
+                  employeeCode: { stringValue: employeeCode },
+                  dateKey: { stringValue: clock.dateKey },
+                  checkInTimeWib: { stringValue: clock.timeWib },
+                  checkInLat: { doubleValue: latitude },
+                  checkInLng: { doubleValue: longitude },
+                  checkInDistanceMeters: { integerValue: String(distanceMeters) },
+                  status: { stringValue: status },
+                  lateMinutes: { integerValue: String(lateMinutes) },
+                  checkOutAt: { nullValue: null },
+                  checkOutTimeWib: { nullValue: null },
+                  checkOutLat: { nullValue: null },
+                  checkOutLng: { nullValue: null },
+                  checkOutDistanceMeters: { nullValue: null },
+                  notes: { stringValue: '' },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'checkInAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        };
+
+        const commitRes = await fetch(`${FIRESTORE_BASE}:commit`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(commitBody),
+        });
+
+        if (!commitRes.ok) {
+          const errText = await commitRes.text();
+          res.status(commitRes.status).json({ error: `Gagal menyimpan absen masuk: ${errText}` });
+          return;
+        }
+
+        res.json({
+          mode: 'check_in',
+          dateKey: clock.dateKey,
+          timeWib: clock.timeWib,
+          status,
+          lateMinutes,
+          distanceMeters,
+          message:
+            status === 'terlambat'
+              ? `Absen Masuk tercatat pukul ${clock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
+              : `Absen Masuk berhasil tercatat tepat waktu pukul ${clock.timeWib} WIB.`,
+        });
+        return;
+      }
+
+      // Already checked in today -> check if already checked out
+      if (existingAttendance.checkOutAt !== null && existingAttendance.checkOutAt !== undefined) {
+        res.status(409).json({
+          error: `Anda sudah mencatat Absen Masuk dan Absen Pulang untuk tanggal ${clock.dateKey}.`,
+        });
+        return;
+      }
+
+      // Second scan of the day -> ABSEN PULANG
+      const commitBody = {
+        writes: [
+          {
+            currentDocument: { exists: true },
+            update: {
+              name: docResourceName,
+              fields: {
+                checkOutTimeWib: { stringValue: clock.timeWib },
+                checkOutLat: { doubleValue: latitude },
+                checkOutLng: { doubleValue: longitude },
+                checkOutDistanceMeters: { integerValue: String(distanceMeters) },
+              },
+            },
+            updateMask: {
+              fieldPaths: [
+                'checkOutTimeWib',
+                'checkOutLat',
+                'checkOutLng',
+                'checkOutDistanceMeters',
+              ],
+            },
+            updateTransforms: [
+              { fieldPath: 'checkOutAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      };
+
+      const commitRes = await fetch(`${FIRESTORE_BASE}:commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(commitBody),
+      });
+
+      if (!commitRes.ok) {
+        const errText = await commitRes.text();
+        res.status(commitRes.status).json({ error: `Gagal menyimpan absen pulang: ${errText}` });
+        return;
+      }
+
+      const earlyLeave = clock.totalSeconds < endSeconds;
+      res.json({
+        mode: 'check_out',
+        dateKey: clock.dateKey,
+        timeWib: clock.timeWib,
+        distanceMeters,
+        earlyLeave,
+        message: earlyLeave
+          ? `Absen Pulang tercatat pukul ${clock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
+          : `Absen Pulang berhasil tercatat pukul ${clock.timeWib} WIB. Terima kasih atas kerja keras Anda hari ini!`,
+      });
+    } catch (err) {
+      console.error('Error in /api/attendance/scan:', err);
+      const message = err instanceof Error ? err.message : 'Terjadi kesalahan server saat validasi absensi.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer();

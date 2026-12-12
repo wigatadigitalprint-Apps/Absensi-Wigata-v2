@@ -1,0 +1,315 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidAttendanceDocId(id) {
+      return id is string && id.size() > 0 && id.size() <= 150 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'wigatadigitalprint@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+      );
+    }
+
+    function isActiveEmployee() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'role', 'position',
+          'phone', 'employeeCode', 'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'role', 'position',
+          'phone', 'employeeCode', 'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.role in ['admin', 'employee']
+        && data.position is string && data.position.size() <= 80
+        && data.phone is string && data.phone.size() <= 30
+        && data.employeeCode is string && data.employeeCode.size() <= 30
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStoreSettings(data) {
+      return data.keys().hasAll([
+          'storeName', 'address', 'latitude', 'longitude', 'radiusMeters',
+          'workStartTime', 'workEndTime', 'timezone', 'activeQrHash',
+          'qrEnabled', 'qrVersion', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'storeName', 'address', 'latitude', 'longitude', 'radiusMeters',
+          'workStartTime', 'workEndTime', 'timezone', 'activeQrHash',
+          'qrEnabled', 'qrVersion', 'updatedAt', 'updatedBy'
+        ])
+        && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 100
+        && data.address is string && data.address.size() <= 250
+        && (data.latitude is int || data.latitude is float) && data.latitude >= -90 && data.latitude <= 90
+        && (data.longitude is int || data.longitude is float) && data.longitude >= -180 && data.longitude <= 180
+        && (data.radiusMeters is int || data.radiusMeters is float) && data.radiusMeters >= 10 && data.radiusMeters <= 10000
+        && data.workStartTime is string && data.workStartTime.size() == 5 && data.workStartTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.workEndTime is string && data.workEndTime.size() == 5 && data.workEndTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.timezone is string && data.timezone.size() > 0 && data.timezone.size() <= 40
+        && data.activeQrHash is string && data.activeQrHash.size() <= 128
+        && data.qrEnabled is bool
+        && (data.qrVersion is int || data.qrVersion is float) && data.qrVersion >= 1
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidStoreQrSecret(data) {
+      return data.keys().hasAll([
+          'activeQrToken', 'qrEnabled', 'qrLabel', 'qrVersion', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'activeQrToken', 'qrEnabled', 'qrLabel', 'qrVersion', 'updatedAt', 'updatedBy'
+        ])
+        && data.activeQrToken is string && data.activeQrToken.size() >= 8 && data.activeQrToken.size() <= 128
+        && data.qrEnabled is bool
+        && data.qrLabel is string && data.qrLabel.size() <= 100
+        && (data.qrVersion is int || data.qrVersion is float) && data.qrVersion >= 1
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasAll([
+          'id', 'userId', 'userName', 'employeeCode', 'dateKey',
+          'checkInAt', 'checkInTimeWib', 'checkInLat', 'checkInLng', 'checkInDistanceMeters',
+          'status', 'lateMinutes', 'checkOutAt', 'checkOutTimeWib',
+          'checkOutLat', 'checkOutLng', 'checkOutDistanceMeters', 'notes', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'userName', 'employeeCode', 'dateKey',
+          'checkInAt', 'checkInTimeWib', 'checkInLat', 'checkInLng', 'checkInDistanceMeters',
+          'status', 'lateMinutes', 'checkOutAt', 'checkOutTimeWib',
+          'checkOutLat', 'checkOutLng', 'checkOutDistanceMeters', 'notes', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 150 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userName is string && data.userName.size() > 0 && data.userName.size() <= 100
+        && data.employeeCode is string && data.employeeCode.size() <= 30
+        && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.checkInAt is timestamp
+        && data.checkInTimeWib is string && data.checkInTimeWib.size() == 8 && data.checkInTimeWib.matches('^\\d{2}:\\d{2}:\\d{2}$')
+        && (data.checkInLat is int || data.checkInLat is float)
+        && (data.checkInLng is int || data.checkInLng is float)
+        && (data.checkInDistanceMeters is int || data.checkInDistanceMeters is float) && data.checkInDistanceMeters >= 0
+        && data.status in ['hadir', 'terlambat']
+        && (data.lateMinutes is int || data.lateMinutes is float) && data.lateMinutes >= 0 && data.lateMinutes <= 1440
+        && (data.checkOutAt == null || data.checkOutAt is timestamp)
+        && (data.checkOutTimeWib == null || (data.checkOutTimeWib is string && data.checkOutTimeWib.size() == 8 && data.checkOutTimeWib.matches('^\\d{2}:\\d{2}:\\d{2}$')))
+        && (data.checkOutLat == null || data.checkOutLat is int || data.checkOutLat is float)
+        && (data.checkOutLng == null || data.checkOutLng is int || data.checkOutLng is float)
+        && (data.checkOutDistanceMeters == null || ((data.checkOutDistanceMeters is int || data.checkOutDistanceMeters is float) && data.checkOutDistanceMeters >= 0))
+        && data.notes is string && data.notes.size() <= 300
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll([
+          'userId', 'userName', 'employeeCode', 'type',
+          'startDate', 'endDate', 'reason', 'status',
+          'adminNote', 'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'userName', 'employeeCode', 'type',
+          'startDate', 'endDate', 'reason', 'status',
+          'adminNote', 'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userName is string && data.userName.size() > 0 && data.userName.size() <= 100
+        && data.employeeCode is string && data.employeeCode.size() <= 30
+        && data.type in ['izin', 'sakit', 'cuti']
+        && data.startDate is string && data.startDate.size() == 10 && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.endDate is string && data.endDate.size() == 10 && data.endDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.adminNote is string && data.adminNote.size() <= 300
+        && (data.reviewedBy == null || (data.reviewedBy is string && data.reviewedBy.size() <= 128))
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Users Collection
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isBootstrappedAdmin() && request.auth.uid == userId && incoming().role == 'admin')
+        );
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isSignedIn()
+            && request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().isActive == existing().isActive
+            && incoming().email == existing().email
+            && incoming().employeeCode == existing().employeeCode
+            && incoming().position == existing().position
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 2. Store Settings Collection
+    match /storeSettings/main {
+      allow get: if isAdmin() || isActiveEmployee();
+      allow list: if false;
+      allow create: if isAdmin() && isValidStoreSettings(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidStoreSettings(incoming()) && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /storeSettings/qrSecret {
+      allow get: if isAdmin();
+      allow list: if false;
+      allow create: if isAdmin() && isValidStoreQrSecret(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidStoreQrSecret(incoming()) && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 3. Attendance Collection
+    match /attendance/{attendanceId} {
+      allow get: if isValidAttendanceDocId(attendanceId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidAttendanceDocId(attendanceId)
+        && isValidAttendanceRecord(incoming())
+        && incoming().id == attendanceId
+        && incoming().checkInAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isActiveEmployee()
+            && incoming().userId == request.auth.uid
+            && attendanceId == (request.auth.uid + '_' + incoming().dateKey)
+            && incoming().checkOutAt == null
+            && incoming().checkOutTimeWib == null
+            && incoming().checkOutLat == null
+            && incoming().checkOutLng == null
+            && incoming().checkOutDistanceMeters == null
+          )
+        );
+      allow update: if isValidAttendanceDocId(attendanceId)
+        && isValidAttendanceRecord(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().dateKey == existing().dateKey
+        && incoming().checkInAt == existing().checkInAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isActiveEmployee()
+            && existing().userId == request.auth.uid
+            && existing().checkOutAt == null
+            && incoming().checkOutAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'checkOutAt', 'checkOutTimeWib', 'checkOutLat',
+              'checkOutLng', 'checkOutDistanceMeters', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidAttendanceDocId(attendanceId) && isAdmin();
+    }
+
+    // 4. Leave Requests Collection
+    match /leaveRequests/{leaveId} {
+      allow get: if isValidId(leaveId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(leaveId)
+        && isValidLeaveRequest(incoming())
+        && isActiveEmployee()
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().adminNote == ''
+        && incoming().reviewedBy == null
+        && incoming().reviewedAt == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(leaveId)
+        && isValidLeaveRequest(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'adminNote', 'reviewedBy', 'reviewedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            isActiveEmployee()
+            && existing().userId == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().status == 'pending'
+            && incoming().adminNote == existing().adminNote
+            && incoming().reviewedBy == existing().reviewedBy
+            && incoming().reviewedAt == existing().reviewedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'type', 'startDate', 'endDate', 'reason', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(leaveId)
+        && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid && existing().status == 'pending'));
+    }
+  }
+}
