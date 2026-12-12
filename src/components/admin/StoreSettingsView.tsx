@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Crosshair, Save, Clock, MapPin } from 'lucide-react';
+import { Crosshair, Save, Clock, MapPin, Search } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { getBestEffortPosition } from '../../lib/geolocation';
 import { generateStoreQrToken, parseFriendlyError, sha256Hex } from '../../lib/utils';
 import type { StoreSettings } from '../../types';
 
@@ -9,6 +10,12 @@ interface StoreSettingsViewProps {
   adminUid: string;
   storeSettings: StoreSettings | null;
   onSaved: () => void;
+}
+
+interface SearchAddressItem {
+  address: string;
+  latitude: number;
+  longitude: number;
 }
 
 export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
@@ -23,6 +30,10 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   const [radiusMeters, setRadiusMeters] = useState(String(storeSettings?.radiusMeters ?? 100));
   const [workStartTime, setWorkStartTime] = useState(storeSettings?.workStartTime ?? '08:30');
   const [workEndTime, setWorkEndTime] = useState(storeSettings?.workEndTime ?? '17:00');
+
+  const [addressQuery, setAddressQuery] = useState('');
+  const [searchingAddress, setSearchingAddress] = useState(false);
+  const [searchResults, setSearchResults] = useState<SearchAddressItem[]>([]);
 
   const [locating, setLocating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -40,32 +51,84 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     }
   }, [storeSettings]);
 
-  const handleUseCurrentGps = () => {
-    if (!navigator.geolocation) {
-      setMessage({ type: 'err', text: 'Perangkat tidak mendukung fitur GPS.' });
-      return;
-    }
+  const handleUseCurrentGps = async () => {
     setLocating(true);
     setMessage(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLatitude(pos.coords.latitude.toFixed(6));
-        setLongitude(pos.coords.longitude.toFixed(6));
-        setLocating(false);
-        setMessage({
-          type: 'ok',
-          text: `Koordinat GPS berhasil diambil (akurasi ±${Math.round(pos.coords.accuracy)} meter). Klik Simpan Pengaturan.`,
-        });
-      },
-      (err) => {
-        setLocating(false);
-        setMessage({
-          type: 'err',
-          text: `Gagal mendapatkan lokasi GPS: ${err.message}. Pastikan izin lokasi diaktifkan.`,
-        });
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
+    try {
+      const fix = await getBestEffortPosition();
+      setLatitude(fix.lat.toFixed(6));
+      setLongitude(fix.lng.toFixed(6));
+
+      // Auto-fill street address via server reverse geocoding
+      let resolvedAddress = '';
+      try {
+        const res = await fetch(
+          `/api/geocode/reverse?lat=${encodeURIComponent(fix.lat)}&lng=${encodeURIComponent(fix.lng)}`
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { address?: string };
+          if (data.address) {
+            resolvedAddress = data.address;
+            setAddress(data.address);
+          }
+        }
+      } catch {
+        // Keep manual address editable if reverse lookup fails
+      }
+
+      setMessage({
+        type: 'ok',
+        text: resolvedAddress
+          ? `Lokasi & alamat GPS berhasil diambil (${fix.source === 'gps' ? 'GPS' : 'Wi-Fi/Jaringan'}, akurasi ±${fix.accuracy}m). Klik Simpan Pengaturan.`
+          : `Koordinat GPS berhasil diambil (akurasi ±${fix.accuracy}m). Lengkapi alamat jika perlu, lalu klik Simpan Pengaturan.`,
+      });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mendapatkan lokasi GPS perangkat.',
+      });
+    } finally {
+      setLocating(false);
+    }
+  };
+
+  const handleSearchAddress = async () => {
+    const q = addressQuery.trim();
+    if (q.length < 3) {
+      setMessage({ type: 'err', text: 'Ketik minimal 3 huruf nama jalan, kelurahan, atau kota.' });
+      return;
+    }
+    setSearchingAddress(true);
+    setMessage(null);
+    setSearchResults([]);
+    try {
+      const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
+      const data = (await res.json()) as { results?: SearchAddressItem[]; error?: string };
+      if (!res.ok) {
+        setMessage({ type: 'err', text: data.error || 'Gagal mencari alamat.' });
+        return;
+      }
+      const list = data.results ?? [];
+      setSearchResults(list);
+      if (list.length === 0) {
+        setMessage({ type: 'err', text: 'Alamat tidak ditemukan. Coba kata kunci jalan/kota yang lebih umum.' });
+      }
+    } catch {
+      setMessage({ type: 'err', text: 'Gagal menghubungi layanan pencarian alamat.' });
+    } finally {
+      setSearchingAddress(false);
+    }
+  };
+
+  const handleSelectAddress = (item: SearchAddressItem) => {
+    setAddress(item.address);
+    setLatitude(item.latitude.toFixed(6));
+    setLongitude(item.longitude.toFixed(6));
+    setSearchResults([]);
+    setMessage({
+      type: 'ok',
+      text: 'Alamat dan koordinat dipilih. Periksa kembali lalu klik Simpan Pengaturan.',
+    });
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -130,7 +193,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           updatedBy: adminUid,
         });
       }
-      setMessage({ type: 'ok', text: 'Pengaturan toko, GPS, dan jam kerja berhasil disimpan.' });
+      setMessage({ type: 'ok', text: 'Pengaturan toko, alamat GPS, dan jam kerja berhasil disimpan.' });
       onSaved();
     } catch (err) {
       try {
@@ -146,7 +209,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   return (
     <div className="space-y-6">
       <div className="rounded-2xl border border-slate-200 bg-white p-5">
-        <h2 className="text-lg font-bold text-slate-900">Pengaturan Toko, GPS & Jam Kerja</h2>
+        <h2 className="text-lg font-bold text-slate-900">Pengaturan Toko, Alamat GPS & Jam Kerja</h2>
         <p className="text-xs text-slate-500">
           Seluruh validasi absensi server menggunakan koordinat, radius, dan jam kerja WIB dari konfigurasi ini.
         </p>
@@ -167,7 +230,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
       <form onSubmit={handleSave} className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Store & GPS Card */}
         <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 lg:col-span-7">
-          <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
             <div className="flex items-center gap-2 text-[#0B1F3A]">
               <MapPin className="h-5 w-5 text-red-600" />
               <h3 className="text-base font-bold">Lokasi Toko & Radius GPS</h3>
@@ -176,11 +239,59 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
               type="button"
               disabled={locating}
               onClick={handleUseCurrentGps}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#143056] disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056] disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Crosshair className="h-4 w-4" />
-              <span>{locating ? 'Mengambil GPS...' : 'Gunakan GPS Saya'}</span>
+              <span>{locating ? 'Mengambil GPS...' : 'Ambil Lokasi & Alamat GPS'}</span>
             </button>
+          </div>
+
+          {/* Address Search Helper */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <label className="block text-xs font-semibold text-slate-700">
+              Cari Alamat Toko Otomatis (opsional jika tidak sedang di lokasi toko)
+            </label>
+            <div className="mt-1.5 flex gap-2">
+              <input
+                type="text"
+                value={addressQuery}
+                onChange={(e) => setAddressQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSearchAddress();
+                  }
+                }}
+                placeholder="Ketik nama jalan / kecamatan / kota..."
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={searchingAddress}
+                onClick={handleSearchAddress}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>{searchingAddress ? 'Mencari...' : 'Cari'}</span>
+              </button>
+            </div>
+            {searchResults.length > 0 && (
+              <div className="mt-2 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+                {searchResults.map((item, idx) => (
+                  <button
+                    key={`${item.latitude}-${item.longitude}-${idx}`}
+                    type="button"
+                    onClick={() => handleSelectAddress(item)}
+                    className="block w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50"
+                  >
+                    <p className="font-medium text-slate-900">{item.address}</p>
+                    <p className="font-mono text-[11px] text-slate-500">
+                      {item.latitude.toFixed(6)}, {item.longitude.toFixed(6)}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

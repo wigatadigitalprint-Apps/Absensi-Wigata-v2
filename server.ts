@@ -147,6 +147,92 @@ async function startServer() {
     });
   });
 
+  app.get('/api/geocode/reverse', async (req: Request, res: Response) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      res.status(400).json({ error: 'Koordinat lat/lng tidak valid.' });
+      return;
+    }
+    try {
+      const url = new URL('https://nominatim.openstreetmap.org/reverse');
+      url.searchParams.set('format', 'jsonv2');
+      url.searchParams.set('lat', lat.toFixed(6));
+      url.searchParams.set('lon', lng.toFixed(6));
+      url.searchParams.set('accept-language', 'id');
+      url.searchParams.set('addressdetails', '1');
+
+      const geoRes = await fetch(url.toString(), {
+        headers: {
+          'User-Agent': 'AbsensiWigataDigitalprint/1.0',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!geoRes.ok) {
+        res.status(502).json({ error: 'Gagal mengambil detail alamat dari peta.' });
+        return;
+      }
+      const data = (await geoRes.json()) as {
+        display_name?: string;
+        address?: Record<string, string>;
+      };
+      const addr = data.address ?? {};
+      const parts = [
+        addr.road || addr.pedestrian || addr.residential,
+        addr.house_number,
+        addr.suburb || addr.village || addr.neighbourhood,
+        addr.city_district || addr.town || addr.city || addr.county,
+        addr.state,
+      ].filter(Boolean);
+      const formattedAddress = parts.length > 0 ? parts.join(', ') : (data.display_name || '');
+      res.json({ address: formattedAddress.slice(0, 250) });
+    } catch {
+      res.status(502).json({ error: 'Layanan alamat sedang sibuk. Anda tetap dapat mengisi alamat manual.' });
+    }
+  });
+
+  app.get('/api/geocode/search', async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 3 || q.length > 150) {
+      res.status(400).json({ error: 'Kata kunci alamat minimal 3 karakter.' });
+      return;
+    }
+    try {
+      const url = new URL('https://nominatim.openstreetmap.org/search');
+      url.searchParams.set('format', 'jsonv2');
+      url.searchParams.set('q', q);
+      url.searchParams.set('countrycodes', 'id');
+      url.searchParams.set('accept-language', 'id');
+      url.searchParams.set('limit', '5');
+
+      const geoRes = await fetch(url.toString(), {
+        headers: {
+          'User-Agent': 'AbsensiWigataDigitalprint/1.0',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!geoRes.ok) {
+        res.status(502).json({ error: 'Pencarian alamat gagal.' });
+        return;
+      }
+      const items = (await geoRes.json()) as Array<{
+        display_name?: string;
+        lat?: string;
+        lon?: string;
+      }>;
+      const results = items
+        .map((item) => ({
+          address: String(item.display_name || '').slice(0, 250),
+          latitude: Number(item.lat),
+          longitude: Number(item.lon),
+        }))
+        .filter((item) => item.address && Number.isFinite(item.latitude) && Number.isFinite(item.longitude));
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: 'Layanan pencarian alamat tidak merespons.' });
+    }
+  });
+
   app.post('/api/attendance/scan', async (req: Request, res: Response) => {
     try {
       const authHeader = req.headers.authorization;
