@@ -116,7 +116,7 @@ export default defineConfig(() => {
             if (id.includes('node_modules/exceljs')) {
               return 'exceljs';
             }
-            if (id.includes('node_modules/html5-qrcode') || id.includes('node_modules/qrcode')) {
+            if (id.includes('node_modules/jsqr') || id.includes('node_modules/qrcode')) {
               return 'qr';
             }
           },
