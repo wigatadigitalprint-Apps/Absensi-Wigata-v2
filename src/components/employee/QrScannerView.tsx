@@ -59,6 +59,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraPermState, setCameraPermState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
   const [coords, setCoords] = useState<{
     lat: number;
     lng: number;
@@ -68,7 +69,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [cameraBlockedInIframe, setCameraBlockedInIframe] = useState(false);
+  const [cameraBlockedHelp, setCameraBlockedHelp] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isInIframe = (() => {
@@ -104,9 +105,29 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
   }, []);
 
-  useEffect(() => {
-    requestGps().catch(() => {});
+  // Inspect permission states cleanly WITHOUT triggering two simultaneous prompts
+  const refreshPermissionStates = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
+    try {
+      const camPerm = await navigator.permissions.query({ name: 'camera' as PermissionName });
+      setCameraPermState(camPerm.state);
+      camPerm.onchange = () => setCameraPermState(camPerm.state);
+    } catch {
+      // Safari/some WebViews do not support permissions.query({ name: 'camera' })
+    }
+    try {
+      const geoPerm = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
+      if (geoPerm.state === 'granted') {
+        requestGps().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
   }, [requestGps]);
+
+  useEffect(() => {
+    refreshPermissionStates();
+  }, [refreshPermissionStates]);
 
   const stopCamera = useCallback(() => {
     if (scanTimerRef.current !== null) {
@@ -194,7 +215,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const openCameraStream = async (targetFacing: 'environment' | 'user') => {
     setResult(null);
-    setCameraBlockedInIframe(false);
+    setCameraBlockedHelp(false);
     if (isCompletedToday) return;
 
     if (typeof window !== 'undefined' && !window.isSecureContext) {
@@ -206,9 +227,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraBlockedHelp(true);
       setResult({
         ok: false,
-        text: 'Peramban Anda tidak mendukung akses kamera langsung. Gunakan tombol "Foto QR (Kamera HP)" di bawah.',
+        text: 'Browser ini tidak mendukung akses kamera live langsung. Gunakan tombol "Foto QR (Kamera HP)" di bawah.',
       });
       return;
     }
@@ -216,10 +238,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     stopCamera();
     setCameraStarting(true);
 
-    // Trigger GPS lookup in background without delaying camera user-gesture
-    if (!coords) {
-      requestGps().catch(() => {});
-    }
+    // IMPORTANT: Do NOT call geolocation simultaneously with getUserMedia!
+    // Mobile Chrome & Safari cancel simultaneous permission dialogs.
+    // GPS is acquired separately via button or after QR decode.
 
     let stream: MediaStream | null = null;
     let lastError: unknown = null;
@@ -250,7 +271,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       } catch (err) {
         lastError = err;
         const errName = err instanceof DOMException ? err.name : '';
-        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+        if (
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'SecurityError'
+        ) {
           break;
         }
       }
@@ -259,18 +284,22 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     if (!stream) {
       setCameraStarting(false);
       setCameraActive(false);
+      await refreshPermissionStates();
+
       const errName = lastError instanceof DOMException ? lastError.name : '';
       const errMsg = lastError instanceof Error ? lastError.message : String(lastError || '');
 
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
-        if (isInIframe) {
-          setCameraBlockedInIframe(true);
-        }
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        errName === 'SecurityError'
+      ) {
+        setCameraBlockedHelp(true);
         setResult({
           ok: false,
           text: isInIframe
-            ? 'Akses kamera diblokir di dalam pratinjau/iframe. Buka aplikasi langsung di tab browser Chrome/Safari atau gunakan tombol "Foto QR (Kamera HP)".'
-            : 'Izin kamera ditolak. Ketuk ikon gembok/pengaturan di bilah alamat browser HP Anda, izinkan Kamera, lalu muat ulang halaman.',
+            ? 'Akses kamera diblokir di dalam pratinjau/iframe. Buka di tab Chrome/Safari langsung atau pakai tombol "Foto QR (Kamera HP)".'
+            : 'Izin kamera ditolak oleh browser/HP. Ikuti panduan aktifkan izin di bawah, atau langsung pakai tombol "Foto QR (Kamera HP)".',
         });
       } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
         setResult({
@@ -283,14 +312,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           text: 'Kamera tidak ditemukan pada perangkat ini. Gunakan tombol "Foto QR (Kamera HP)" jika tersedia.',
         });
       } else {
+        setCameraBlockedHelp(true);
         setResult({
           ok: false,
-          text: `Gagal mengakses kamera (${errName || errMsg || 'tidak diketahui'}). Anda tetap bisa memakai tombol "Foto QR (Kamera HP)".`,
+          text: `Gagal mengakses kamera (${errName || errMsg || 'tidak diketahui'}). Gunakan tombol "Foto QR (Kamera HP)".`,
         });
       }
       return;
     }
 
+    setCameraPermState('granted');
     streamRef.current = stream;
     setCameraActive(true);
 
@@ -304,7 +335,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     try {
       await videoEl.play();
     } catch {
-      // Some mobile browsers auto-play on loadedmetadata
+      // Auto-plays on loadedmetadata on some mobile browsers
     }
     setCameraStarting(false);
 
@@ -375,6 +406,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     if (!file) return;
 
     setResult(null);
+    setCameraBlockedHelp(false);
     setSubmitting(true);
     try {
       stopCamera();
@@ -389,7 +421,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       const canvas = canvasRef.current || document.createElement('canvas');
       const maxDim = 1200;
-      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height));
+      const scale = Math.min(
+        1,
+        maxDim / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height)
+      );
       const w = Math.max(1, Math.floor((img.naturalWidth || img.width) * scale));
       const h = Math.max(1, Math.floor((img.naturalHeight || img.height) * scale));
       canvas.width = w;
@@ -449,7 +484,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-4 w-4 ${gpsLoading ? 'animate-spin' : ''}`} />
-            <span>{gpsLoading ? 'Mencari GPS...' : 'Perbarui Lokasi GPS'}</span>
+            <span>{gpsLoading ? 'Mencari GPS...' : 'Cek / Perbarui Lokasi GPS'}</span>
           </button>
         </div>
 
@@ -463,7 +498,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 {coords.source === 'gps' ? 'GPS' : 'Jaringan'})
               </span>
             ) : (
-              <span>Koordinat GPS belum tersedia</span>
+              <span>Lokasi GPS akan diambil saat cek GPS atau setelah scan QR</span>
             )}
           </span>
           {previewDistance !== null && storeSettings && (
@@ -486,7 +521,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         )}
       </div>
 
-      {/* Verification Result */}
+      {/* Verification Result & Detailed Permission Recovery Guide */}
       {result && (
         <div
           className={`space-y-3 rounded-2xl border p-4 text-sm font-medium ${
@@ -503,16 +538,44 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             )}
             <span>{result.text}</span>
           </div>
-          {cameraBlockedInIframe && (
-            <a
-              href={typeof window !== 'undefined' ? window.location.href : '/'}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl bg-[#0B1F3A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#143056]"
-            >
-              <ExternalLink className="h-4 w-4" />
-              <span>Buka di Tab Browser Penuh (Untuk Kamera & Install)</span>
-            </a>
+
+          {cameraBlockedHelp && (
+            <div className="rounded-xl border border-red-200 bg-white p-3.5 text-xs font-normal text-slate-700 space-y-2.5">
+              <p className="font-bold text-slate-900">Cara Mengaktifkan Kamera di HP:</p>
+              <ol className="list-decimal space-y-1 pl-4">
+                <li>
+                  <strong>Reset Izin Situs Chrome Android:</strong> Ketuk ikon garis/gembok di sebelah kiri alamat website (URL) &rarr; pilih <strong>Izin (Permissions)</strong> &rarr; aktifkan <strong>Kamera</strong>, lalu muat ulang halaman.
+                </li>
+                <li>
+                  <strong>Cek Izin Aplikasi HP:</strong> Buka Pengaturan HP &rarr; Aplikasi &rarr; Chrome &rarr; Izin &rarr; pastikan <strong>Kamera</strong> diizinkan.
+                </li>
+                <li>
+                  <strong>Cara Tercepat:</strong> Langsung ketuk tombol <strong>Foto QR (Kamera HP)</strong> di bawah untuk memotret QR memakai aplikasi kamera bawaan HP Anda.
+                </li>
+              </ol>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                {isInIframe && (
+                  <a
+                    href={typeof window !== 'undefined' ? window.location.href : '/'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Buka di Tab Browser Penuh</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  <span>Foto QR Sekarang</span>
+                </button>
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -556,7 +619,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 muted
                 className="h-full w-full object-cover"
               />
-              {/* Clean Scan Guide Frame */}
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <div className="h-56 w-56 rounded-2xl border-2 border-red-500/90 shadow-[0_0_0_9999px_rgba(11,31,58,0.42)]" />
               </div>
@@ -576,7 +638,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                   {submitting ? 'Memverifikasi QR & Lokasi di Server...' : 'Kamera Scanner Siap'}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Pastikan Anda berada di dalam radius toko sebelum memindai QR Code.
+                  {cameraPermState === 'denied'
+                    ? 'Izin kamera browser saat ini diblokir. Gunakan tombol Foto QR atau aktifkan izin kamera di pengaturan browser.'
+                    : 'Pastikan Anda berada di dalam radius toko sebelum memindai QR Code.'}
                 </p>
 
                 <div className="mt-5 flex w-full flex-col gap-2.5">
@@ -605,7 +669,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                     className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <ImagePlus className="h-4 w-4" />
-                    <span>Foto QR (Kamera HP Alternatif)</span>
+                    <span>Foto QR (Kamera HP)</span>
                   </button>
                 </div>
 
