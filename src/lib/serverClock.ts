@@ -58,7 +58,10 @@ export async function isBackendApiAvailable(): Promise<boolean> {
     return cachedBackendStatus === 'available';
   }
   try {
-    const res = await fetch('/api/server-time', { cache: 'no-store' });
+    const res = await fetch('/api/server-time', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(2500),
+    });
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       cachedBackendStatus = 'available';
@@ -82,7 +85,10 @@ export async function isBackendApiAvailable(): Promise<boolean> {
 export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
   if (cachedBackendStatus !== 'unavailable') {
     try {
-      const apiRes = await fetch('/api/server-time', { cache: 'no-store' });
+      const apiRes = await fetch('/api/server-time', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(2500),
+      });
       const contentType = apiRes.headers.get('content-type') || '';
       if (apiRes.ok && contentType.includes('application/json')) {
         const raw = await apiRes.text();
@@ -118,7 +124,11 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
   let dateHeader: string | null = null;
 
   try {
-    const headRes = await fetch(`${origin}/?_clock=${bust}`, { method: 'HEAD', cache: 'no-store' });
+    const headRes = await fetch(`${origin}/?_clock=${bust}`, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(2500),
+    });
     dateHeader = headRes.headers.get('date');
   } catch {
     // try GET fallback
@@ -129,6 +139,7 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
       const getRes = await fetch(`${origin}/manifest.webmanifest?_clock=${bust}`, {
         method: 'GET',
         cache: 'no-store',
+        signal: AbortSignal.timeout(2500),
       });
       dateHeader = getRes.headers.get('date');
     } catch {

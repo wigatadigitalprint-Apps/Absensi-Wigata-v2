@@ -369,8 +369,16 @@ async function startServer() {
         return;
       }
 
-      // 1. Fetch verified user profile from Firestore (never trust client role/name)
-      const userDoc = await fetchFirestoreDoc(`users/${uid}`, idToken);
+      const clock = getJakartaClock();
+      const attendanceDocId = `${uid}_${clock.dateKey}`;
+
+      // Fetch user profile, store settings, and today's attendance in parallel
+      const [userDoc, settingsDoc, existingAttendance] = await Promise.all([
+        fetchFirestoreDoc(`users/${uid}`, idToken),
+        fetchFirestoreDoc('storeSettings/main', idToken),
+        fetchFirestoreDoc(`attendance/${attendanceDocId}`, idToken),
+      ]);
+
       if (!userDoc) {
         res.status(403).json({
           error: 'Akun Anda belum terdaftar sebagai karyawan Wigata Digitalprint. Hubungi Admin.',
@@ -387,8 +395,6 @@ async function startServer() {
       const userName = String(userDoc.name || 'Karyawan').slice(0, 100);
       const employeeCode = String(userDoc.employeeCode || '-').slice(0, 30);
 
-      // 2. Fetch store settings from Firestore
-      const settingsDoc = await fetchFirestoreDoc('storeSettings/main', idToken);
       if (!settingsDoc) {
         res.status(400).json({
           error: 'Pengaturan toko & QR belum dikonfigurasi oleh Admin.',
@@ -445,15 +451,11 @@ async function startServer() {
         return;
       }
 
-      // 5. Authoritative server clock in Asia/Jakarta
-      const clock = getJakartaClock();
+      // 5. Work schedule bounds in Asia/Jakarta
       const workStartStr = typeof settingsDoc.workStartTime === 'string' ? settingsDoc.workStartTime : '08:30';
       const workEndStr = typeof settingsDoc.workEndTime === 'string' ? settingsDoc.workEndTime : '17:00';
       const startSeconds = parseTimeToSeconds(workStartStr, 8, 30);
       const endSeconds = parseTimeToSeconds(workEndStr, 17, 0);
-
-      const attendanceDocId = `${uid}_${clock.dateKey}`;
-      const existingAttendance = await fetchFirestoreDoc(`attendance/${attendanceDocId}`, idToken);
 
       const docResourceName = `projects/${firebaseConfig.projectId}/databases/${databaseId}/documents/attendance/${attendanceDocId}`;
 

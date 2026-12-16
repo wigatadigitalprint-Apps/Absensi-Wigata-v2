@@ -8,6 +8,7 @@ export interface GeoFix {
 
 export interface GeoOptions {
   targetAccuracyMeters?: number;
+  settleMs?: number;
   timeoutMs?: number;
   onProgress?: (fix: GeoFix) => void;
 }
@@ -20,9 +21,57 @@ export function isDefaultStoreCoords(lat?: number | null, lng?: number | null): 
 }
 
 /**
- * High-accuracy Android & mobile geolocation helper using watchPosition.
- * Rejects stale cached coordinates when waiting for a real satellite/Wi-Fi fix
- * and progressively refines accuracy up to the configured timeout.
+ * Starts a continuous realtime geolocation watcher while the scanner is active,
+ * keeping GPS warm so QR submission finishes with zero GPS wait.
+ */
+export function subscribeRealtimePosition(
+  onFix: (fix: GeoFix) => void,
+  onPermissionDenied?: () => void
+): () => void {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.geolocation ||
+    (typeof window !== 'undefined' && !window.isSecureContext)
+  ) {
+    return () => {};
+  }
+
+  const watchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      const acc = Math.round(pos.coords.accuracy);
+      onFix({
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: acc,
+        source: acc <= 80 ? 'gps' : 'network',
+        timestamp: Date.now(),
+      });
+    },
+    (err) => {
+      if (err && err.code === 1) {
+        onPermissionDenied?.();
+      }
+    },
+    {
+      enableHighAccuracy: true,
+      maximumAge: 5000,
+      timeout: 10000,
+    }
+  );
+
+  return () => {
+    try {
+      navigator.geolocation.clearWatch(watchId);
+    } catch {
+      // ignore
+    }
+  };
+}
+
+/**
+ * Fast high-accuracy Android & mobile geolocation helper using watchPosition.
+ * Resolves immediately at targetAccuracyMeters, or settles quickly (1.2s) once
+ * a usable fresh fix (<= 85m) arrives instead of waiting for the full timeout.
  */
 export async function getBestEffortPosition(options: GeoOptions = {}): Promise<GeoFix> {
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -33,8 +82,9 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
     throw new Error('Akses GPS memerlukan koneksi HTTPS yang aman.');
   }
 
-  const targetAccuracy = options.targetAccuracyMeters ?? 25;
-  const timeoutMs = options.timeoutMs ?? 14000;
+  const targetAccuracy = options.targetAccuracyMeters ?? 30;
+  const settleMs = options.settleMs ?? 1200;
+  const timeoutMs = options.timeoutMs ?? 6000;
 
   return new Promise<GeoFix>((resolve, reject) => {
     let settled = false;
@@ -43,6 +93,7 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
     let permissionDenied = false;
     let watchId: number | null = null;
     let timerId: number | null = null;
+    let settleTimerId: number | null = null;
 
     const cleanup = () => {
       if (watchId !== null) {
@@ -56,6 +107,10 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
       if (timerId !== null) {
         window.clearTimeout(timerId);
         timerId = null;
+      }
+      if (settleTimerId !== null) {
+        window.clearTimeout(settleTimerId);
+        settleTimerId = null;
       }
     };
 
@@ -101,6 +156,14 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
 
         if (isFresh && fix.accuracy <= targetAccuracy) {
           finishSuccess(fix);
+          return;
+        }
+
+        if (isFresh && fix.accuracy <= 85 && settleTimerId === null) {
+          settleTimerId = window.setTimeout(() => {
+            const chosen = bestFreshFix || bestAnyFix;
+            if (chosen) finishSuccess(chosen);
+          }, settleMs);
         }
       },
       (err) => {
@@ -113,7 +176,7 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 0,
+        maximumAge: 3000,
         timeout: timeoutMs,
       }
     );
@@ -161,8 +224,8 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
         },
         {
           enableHighAccuracy: false,
-          maximumAge: 0,
-          timeout: 7000,
+          maximumAge: 10000,
+          timeout: 4500,
         }
       );
     }, timeoutMs);

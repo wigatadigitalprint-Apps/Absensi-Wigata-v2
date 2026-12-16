@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { collection, doc, getDoc, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { collection, doc, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { Home, QrCode, History, FileText, LogOut, Clock, CheckCircle2 } from 'lucide-react';
 import { EmployeeHistoryView } from '../components/employee/EmployeeHistoryView';
 import { EmployeeLeaveView } from '../components/employee/EmployeeLeaveView';
@@ -7,7 +7,7 @@ import { QrScannerView } from '../components/employee/QrScannerView';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useAuth } from '../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { fetchAuthoritativeJakartaClock } from '../lib/serverClock';
+import { fetchAuthoritativeJakartaClock, formatJakartaClockFromDate } from '../lib/serverClock';
 import { formatIndonesianDate, getJakartaDateKey } from '../lib/utils';
 import type { AttendanceRecord, LeaveRequest, StoreSettings } from '../types';
 
@@ -21,10 +21,15 @@ export const EmployeeDashboard: React.FC = () => {
   const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
   const [attendanceList, setAttendanceList] = useState<AttendanceRecord[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const serverBaseRef = useRef<{ serverEpochMs: number; perfNowMs: number } | null>(null);
 
   const syncServerClock = useCallback(async () => {
     try {
       const clock = await fetchAuthoritativeJakartaClock();
+      serverBaseRef.current = {
+        serverEpochMs: clock.epochMs,
+        perfNowMs: performance.now(),
+      };
       setTodayKey(clock.dateKey);
       setServerTimeWib(clock.timeWib);
     } catch {
@@ -34,17 +39,30 @@ export const EmployeeDashboard: React.FC = () => {
 
   useEffect(() => {
     syncServerClock();
-    const timer = setInterval(syncServerClock, 15000);
-    return () => clearInterval(timer);
+    const syncTimer = setInterval(syncServerClock, 30000);
+    const tickTimer = setInterval(() => {
+      if (!serverBaseRef.current) return;
+      const elapsed = performance.now() - serverBaseRef.current.perfNowMs;
+      const liveServerDate = new Date(serverBaseRef.current.serverEpochMs + elapsed);
+      const formatted = formatJakartaClockFromDate(liveServerDate);
+      setTodayKey(formatted.dateKey);
+      setServerTimeWib(formatted.timeWib);
+    }, 1000);
+    return () => {
+      clearInterval(syncTimer);
+      clearInterval(tickTimer);
+    };
   }, [syncServerClock]);
 
-  const loadStoreSettings = useCallback(async () => {
-    try {
-      const snap = await getDoc(doc(db, 'storeSettings', 'main'));
-      setStoreSettings(snap.exists() ? (snap.data() as StoreSettings) : null);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, 'storeSettings/main');
-    }
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'storeSettings', 'main'),
+      (snap) => {
+        setStoreSettings(snap.exists() ? (snap.data() as StoreSettings) : null);
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, 'storeSettings/main')
+    );
+    return unsub;
   }, []);
 
   const loadLeaveRequests = useCallback(async () => {
@@ -66,9 +84,8 @@ export const EmployeeDashboard: React.FC = () => {
   }, [profile]);
 
   useEffect(() => {
-    loadStoreSettings();
     loadLeaveRequests();
-  }, [loadStoreSettings, loadLeaveRequests]);
+  }, [loadLeaveRequests]);
 
   // Live subscription to employee's own attendance records
   useEffect(() => {
