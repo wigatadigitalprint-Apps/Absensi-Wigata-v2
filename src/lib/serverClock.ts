@@ -6,6 +6,8 @@ export interface ServerClock {
   source: 'api' | 'http-date';
 }
 
+let cachedBackendStatus: 'unknown' | 'available' | 'unavailable' = 'unknown';
+
 export function formatJakartaClockFromDate(date: Date): Omit<ServerClock, 'source'> {
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
@@ -48,16 +50,41 @@ export function parseTimeToSeconds(hhmm: string, fallbackHour: number, fallbackM
 }
 
 /**
+ * Checks whether the Express `/api/*` backend is mounted on this origin.
+ * Prevents firing POST `/api/attendance/scan` on static preview hosts that return 404.
+ */
+export async function isBackendApiAvailable(): Promise<boolean> {
+  if (cachedBackendStatus !== 'unknown') {
+    return cachedBackendStatus === 'available';
+  }
+  try {
+    const res = await fetch('/api/server-time', { cache: 'no-store' });
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
+      cachedBackendStatus = 'available';
+      return true;
+    }
+    if (res.status === 404 || !contentType.includes('application/json')) {
+      cachedBackendStatus = 'unavailable';
+      return false;
+    }
+  } catch {
+    // Transient network error — keep status unknown so next call can retry
+  }
+  return false;
+}
+
+/**
  * Fetches authoritative WIB clock from Express `/api/server-time` when available,
  * or falls back cleanly to same-origin server HTTP `Date` header on static hosting.
  * Never uses the user's local phone clock.
  */
 export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
-  try {
-    const apiRes = await fetch('/api/server-time', { cache: 'no-store' });
-    if (apiRes.ok) {
+  if (cachedBackendStatus !== 'unavailable') {
+    try {
+      const apiRes = await fetch('/api/server-time', { cache: 'no-store' });
       const contentType = apiRes.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (apiRes.ok && contentType.includes('application/json')) {
         const raw = await apiRes.text();
         const data = JSON.parse(raw) as {
           dateKey?: string;
@@ -65,6 +92,7 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
           epochMs?: number;
         };
         if (data.dateKey && data.timeWib) {
+          cachedBackendStatus = 'available';
           const [h, m, s] = data.timeWib.split(':').map(Number);
           return {
             dateKey: data.dateKey,
@@ -74,10 +102,12 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
             source: 'api',
           };
         }
+      } else if (apiRes.status === 404 || !contentType.includes('application/json')) {
+        cachedBackendStatus = 'unavailable';
       }
+    } catch {
+      // Fall through to HTTP Date header check
     }
-  } catch {
-    // Fall through to HTTP Date header check
   }
 
   const origin =

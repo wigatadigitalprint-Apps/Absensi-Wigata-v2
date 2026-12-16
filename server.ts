@@ -238,6 +238,97 @@ async function startServer() {
     }
   });
 
+  app.get('/api/maps/resolve', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 500) {
+      res.status(400).json({ error: 'Link Google Maps tidak valid.' });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Format URL tidak valid.' });
+      return;
+    }
+
+    const allowedHosts = new Set([
+      'maps.app.goo.gl',
+      'goo.gl',
+      'maps.google.com',
+      'www.google.com',
+      'google.com',
+      'maps.google.co.id',
+      'www.google.co.id',
+    ]);
+    if (parsedUrl.protocol !== 'https:' || !allowedHosts.has(parsedUrl.hostname.toLowerCase())) {
+      res.status(400).json({ error: 'Hanya link resmi Google Maps (https) yang diizinkan.' });
+      return;
+    }
+
+    const extractCoords = (text: string): { lat: number; lng: number } | null => {
+      const patterns = [
+        /[?&](?:q|ll|query|destination|center)=(-?\d+(?:\.\d+)?)(?:,|%2C)(-?\d+(?:\.\d+)?)/i,
+        /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/,
+        /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/,
+      ];
+      for (const regex of patterns) {
+        const match = regex.exec(text);
+        if (match) {
+          const lat = Number(match[1]);
+          const lng = Number(match[2]);
+          if (
+            Number.isFinite(lat) &&
+            Number.isFinite(lng) &&
+            lat >= -90 &&
+            lat <= 90 &&
+            lng >= -180 &&
+            lng <= 180
+          ) {
+            return { lat, lng };
+          }
+        }
+      }
+      return null;
+    };
+
+    try {
+      const direct = extractCoords(parsedUrl.toString());
+      if (direct) {
+        res.json({ latitude: direct.lat, longitude: direct.lng });
+        return;
+      }
+
+      const mapRes = await fetch(parsedUrl.toString(), {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+
+      const fromFinalUrl = extractCoords(mapRes.url);
+      if (fromFinalUrl) {
+        res.json({ latitude: fromFinalUrl.lat, longitude: fromFinalUrl.lng });
+        return;
+      }
+
+      const html = await mapRes.text();
+      const fromHtml = extractCoords(html);
+      if (fromHtml) {
+        res.json({ latitude: fromHtml.lat, longitude: fromHtml.lng });
+        return;
+      }
+
+      res.status(422).json({
+        error: 'Koordinat tidak ditemukan di link tersebut. Salin koordinat angka dari Google Maps lalu tempel langsung.',
+      });
+    } catch {
+      res.status(502).json({ error: 'Gagal membuka link Google Maps singkat.' });
+    }
+  });
+
   app.post('/api/attendance/scan', async (req: Request, res: Response) => {
     try {
       const authHeader = req.headers.authorization;
@@ -509,6 +600,10 @@ async function startServer() {
     }
   });
 
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -519,8 +614,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

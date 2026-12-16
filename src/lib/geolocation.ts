@@ -12,10 +12,17 @@ export interface GeoOptions {
   onProgress?: (fix: GeoFix) => void;
 }
 
+export function isDefaultStoreCoords(lat?: number | null, lng?: number | null): boolean {
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return true;
+  }
+  return Math.abs(lat - -6.2) < 0.0001 && Math.abs(lng - 106.816666) < 0.0001;
+}
+
 /**
  * High-accuracy Android & mobile geolocation helper using watchPosition.
- * Avoids stale cached fixes (maximumAge: 0) and progressively waits for
- * satellite GPS to refine accuracy instead of returning the first coarse cell fix.
+ * Rejects stale cached coordinates when waiting for a real satellite/Wi-Fi fix
+ * and progressively refines accuracy up to the configured timeout.
  */
 export async function getBestEffortPosition(options: GeoOptions = {}): Promise<GeoFix> {
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -27,11 +34,12 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
   }
 
   const targetAccuracy = options.targetAccuracyMeters ?? 25;
-  const timeoutMs = options.timeoutMs ?? 12000;
+  const timeoutMs = options.timeoutMs ?? 14000;
 
   return new Promise<GeoFix>((resolve, reject) => {
     let settled = false;
-    let bestFix: GeoFix | null = null;
+    let bestFreshFix: GeoFix | null = null;
+    let bestAnyFix: GeoFix | null = null;
     let permissionDenied = false;
     let watchId: number | null = null;
     let timerId: number | null = null;
@@ -67,21 +75,31 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
 
     watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        const now = Date.now();
+        const ageMs = pos.timestamp ? Math.max(0, now - pos.timestamp) : 0;
+        const isFresh = ageMs <= 25000;
         const acc = Math.round(pos.coords.accuracy);
+
         const fix: GeoFix = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracy: acc,
           source: acc <= 80 ? 'gps' : 'network',
-          timestamp: Date.now(),
+          timestamp: now,
         };
 
-        if (!bestFix || fix.accuracy < bestFix.accuracy) {
-          bestFix = fix;
+        if (!bestAnyFix || fix.accuracy < bestAnyFix.accuracy) {
+          bestAnyFix = fix;
+        }
+
+        if (isFresh && (!bestFreshFix || fix.accuracy < bestFreshFix.accuracy)) {
+          bestFreshFix = fix;
+          options.onProgress?.(fix);
+        } else if (!bestFreshFix && bestAnyFix === fix) {
           options.onProgress?.(fix);
         }
 
-        if (fix.accuracy <= targetAccuracy) {
+        if (isFresh && fix.accuracy <= targetAccuracy) {
           finishSuccess(fix);
         }
       },
@@ -102,8 +120,9 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
 
     timerId = window.setTimeout(() => {
       if (settled) return;
-      if (bestFix) {
-        finishSuccess(bestFix);
+      const chosen = bestFreshFix || bestAnyFix;
+      if (chosen) {
+        finishSuccess(chosen);
         return;
       }
       if (permissionDenied) {
@@ -113,7 +132,6 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
         return;
       }
 
-      // Cleanup high-accuracy watch before trying quick coarse fallback
       cleanup();
       navigator.geolocation.getCurrentPosition(
         (fallbackPos) => {
@@ -183,4 +201,23 @@ export function parseGoogleMapsCoordinates(input: string): { lat: number; lng: n
     }
   }
   return null;
+}
+
+export function isGoogleMapsShareUrl(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'maps.app.goo.gl' ||
+      host === 'goo.gl' ||
+      host.endsWith('.google.com') ||
+      host === 'google.com' ||
+      host.endsWith('.google.co.id') ||
+      host === 'google.co.id'
+    );
+  } catch {
+    return false;
+  }
 }

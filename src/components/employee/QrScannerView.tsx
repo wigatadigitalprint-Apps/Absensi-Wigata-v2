@@ -17,8 +17,12 @@ import {
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { getBestEffortPosition, type GeoFix } from '../../lib/geolocation';
-import { fetchAuthoritativeJakartaClock, parseTimeToSeconds } from '../../lib/serverClock';
+import { getBestEffortPosition, isDefaultStoreCoords, type GeoFix } from '../../lib/geolocation';
+import {
+  fetchAuthoritativeJakartaClock,
+  isBackendApiAvailable,
+  parseTimeToSeconds,
+} from '../../lib/serverClock';
 import { haversineDistanceMeters, parseFriendlyError, sha256Hex } from '../../lib/utils';
 import type { AttendanceRecord, StoreSettings, UserProfile } from '../../types';
 
@@ -116,6 +120,15 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [cameraBlockedHelp, setCameraBlockedHelp] = useState(false);
+  const [distanceHelp, setDistanceHelp] = useState<{
+    distanceMeters: number;
+    radiusMeters: number;
+    userLat: number;
+    userLng: number;
+    userAccuracy: number;
+    storeLat: number;
+    storeLng: number;
+  } | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isInIframe = (() => {
@@ -311,13 +324,25 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         storeLng
       );
       if (distanceMeters > radiusMeters) {
+        setDistanceHelp({
+          distanceMeters,
+          radiusMeters,
+          userLat: freshCoords.lat,
+          userLng: freshCoords.lng,
+          userAccuracy: freshCoords.accuracy,
+          storeLat,
+          storeLng,
+        });
+        const defaultHint = isDefaultStoreCoords(storeLat, storeLng)
+          ? ' Catatan: Titik toko masih di koordinat default Jakarta — minta Admin mengatur lokasi toko di menu Pengaturan.'
+          : '';
         const accuracyHint =
           freshCoords.accuracy > 80
             ? ` (akurasi GPS HP Anda saat ini ±${freshCoords.accuracy}m — sinyal lemah. Aktifkan 'Akurasi Lokasi' di Pengaturan Lokasi HP atau dekati pintu toko lalu coba lagi)`
             : '';
         return {
           ok: false,
-          text: `Lokasi Anda berjarak ${distanceMeters} meter dari toko (batas maksimal ${radiusMeters} meter)${accuracyHint}. Pastikan Anda berada di area Wigata Digitalprint.`,
+          text: `Lokasi Anda berjarak ${distanceMeters} meter dari titik toko (batas maksimal ${radiusMeters} meter)${accuracyHint}.${defaultHint}`,
         };
       }
 
@@ -429,64 +454,80 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       if (processingRef.current || !firebaseUser || !cleanPayload) return;
       processingRef.current = true;
       setSubmitting(true);
+      setDistanceHelp(null);
       setResult(null);
 
       try {
         stopCamera();
 
         const freshCoords = await requestGps(false);
-        const rawToken = await firebaseUser.getIdToken();
-        const idToken = rawToken.replace(/[\r\n\s]+/g, '');
-        if (!idToken) {
-          throw new Error('Sesi login tidak valid. Silakan keluar lalu login ulang.');
-        }
-
-        const origin =
-          typeof window !== 'undefined' && window.location?.origin?.startsWith('http')
-            ? window.location.origin
-            : '';
-        const scanUrl = `${origin}/api/attendance/scan`;
+        const hasBackendApi = await isBackendApiAvailable();
 
         let backendResultHandled = false;
-        try {
-          const res = await fetch(scanUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              qrPayload: cleanPayload,
-              latitude: freshCoords.lat,
-              longitude: freshCoords.lng,
-              accuracy: freshCoords.accuracy,
-            }),
-          });
-
-          const contentType = res.headers.get('content-type') || '';
-          const rawText = await res.text();
-          const isJson = contentType.includes('application/json');
-
-          if (res.status !== 404 && isJson && rawText) {
-            const data = JSON.parse(rawText) as ScanApiResponse;
-            backendResultHandled = true;
-            if (!res.ok) {
-              setResult({
-                ok: false,
-                text:
-                  data.error ||
-                  `Validasi absensi gagal (HTTP ${res.status}). Pastikan Anda memindai QR resmi di area toko.`,
-              });
-            } else {
-              setResult({
-                ok: true,
-                text: data.message || 'Absensi berhasil tercatat pada server.',
-              });
-              onScanSuccess();
-            }
+        if (hasBackendApi) {
+          const rawToken = await firebaseUser.getIdToken();
+          const idToken = rawToken.replace(/[\r\n\s]+/g, '');
+          if (!idToken) {
+            throw new Error('Sesi login tidak valid. Silakan keluar lalu login ulang.');
           }
-        } catch {
-          // Fall back to verified Firestore flow when backend endpoint is unavailable
+
+          const origin =
+            typeof window !== 'undefined' && window.location?.origin?.startsWith('http')
+              ? window.location.origin
+              : '';
+          const scanUrl = `${origin}/api/attendance/scan`;
+
+          try {
+            const res = await fetch(scanUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                qrPayload: cleanPayload,
+                latitude: freshCoords.lat,
+                longitude: freshCoords.lng,
+                accuracy: freshCoords.accuracy,
+              }),
+            });
+
+            const contentType = res.headers.get('content-type') || '';
+            const rawText = await res.text();
+            const isJson = contentType.includes('application/json');
+
+            if (res.status !== 404 && isJson && rawText) {
+              const data = JSON.parse(rawText) as ScanApiResponse;
+              backendResultHandled = true;
+              if (!res.ok) {
+                if (typeof data.distanceMeters === 'number' && storeSettings) {
+                  setDistanceHelp({
+                    distanceMeters: data.distanceMeters,
+                    radiusMeters: storeSettings.radiusMeters,
+                    userLat: freshCoords.lat,
+                    userLng: freshCoords.lng,
+                    userAccuracy: freshCoords.accuracy,
+                    storeLat: storeSettings.latitude,
+                    storeLng: storeSettings.longitude,
+                  });
+                }
+                setResult({
+                  ok: false,
+                  text:
+                    data.error ||
+                    'Validasi absensi gagal. Pastikan Anda memindai QR resmi di area toko.',
+                });
+              } else {
+                setResult({
+                  ok: true,
+                  text: data.message || 'Absensi berhasil tercatat pada server.',
+                });
+                onScanSuccess();
+              }
+            }
+          } catch {
+            // Fall back to verified Firestore flow when backend endpoint is unavailable
+          }
         }
 
         if (!backendResultHandled) {
@@ -510,7 +551,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         processingRef.current = false;
       }
     },
-    [firebaseUser, onScanSuccess, requestGps, stopCamera, submitAttendanceViaFirestore]
+    [firebaseUser, onScanSuccess, requestGps, stopCamera, storeSettings, submitAttendanceViaFirestore]
   );
 
   const openCameraStream = async (targetFacing: 'environment' | 'user', explicitDeviceId?: string) => {
@@ -901,8 +942,32 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const showCameraBox = cameraActive || cameraStarting;
 
+  const isDefaultStoreLocation = Boolean(
+    storeSettings && isDefaultStoreCoords(storeSettings.latitude, storeSettings.longitude)
+  );
+
+  const mapsCompareUrl =
+    coords && storeSettings
+      ? `https://www.google.com/maps/dir/?api=1&origin=${coords.lat.toFixed(6)},${coords.lng.toFixed(
+          6
+        )}&destination=${storeSettings.latitude.toFixed(6)},${storeSettings.longitude.toFixed(6)}`
+      : null;
+
   return (
     <div className="space-y-5">
+      {/* Default Store Coordinates Warning */}
+      {isDefaultStoreLocation && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div>
+            <p className="font-bold">Lokasi toko belum diatur oleh Admin (masih titik default Jakarta)</p>
+            <p className="mt-0.5 text-amber-900">
+              Minta Admin membuka menu <strong>Pengaturan</strong> lalu menekan <strong>Ambil GPS Akurat Sekarang</strong> atau menempel link Google Maps toko Wigata Digitalprint agar absensi tidak ditolak.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Iframe Breakout Banner on Mobile/Embedded Preview */}
       {isInIframe && (
         <div className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 sm:flex-row sm:items-center">
@@ -974,6 +1039,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               <span className={`font-semibold ${isWithinRadius ? 'text-emerald-700' : 'text-red-600'}`}>
                 Jarak ke toko: {previewDistance}m (maks {storeSettings.radiusMeters}m)
               </span>
+              {mapsCompareUrl && (
+                <a
+                  href={mapsCompareUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#0B1F3A] hover:underline"
+                >
+                  <span>Cek Peta</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
             </>
           )}
         </div>
@@ -1009,6 +1085,45 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             )}
             <span>{result.text}</span>
           </div>
+
+          {distanceHelp && (
+            <div className="rounded-xl border border-red-200 bg-white p-3.5 text-xs font-normal text-slate-700 space-y-2">
+              <p className="font-bold text-slate-900">Perbandingan Koordinat Lokasi:</p>
+              <div className="grid grid-cols-1 gap-1.5 font-mono text-[11px] sm:grid-cols-2">
+                <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+                  <span className="block font-sans font-semibold text-slate-600">Posisi HP Anda (±{distanceHelp.userAccuracy}m)</span>
+                  <span className="text-slate-900">
+                    {distanceHelp.userLat.toFixed(6)}, {distanceHelp.userLng.toFixed(6)}
+                  </span>
+                </div>
+                <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+                  <span className="block font-sans font-semibold text-slate-600">Titik Toko Tersimpan (Radius {distanceHelp.radiusMeters}m)</span>
+                  <span className="text-slate-900">
+                    {distanceHelp.storeLat.toFixed(6)}, {distanceHelp.storeLng.toFixed(6)}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <a
+                  href={`https://www.google.com/maps/dir/?api=1&origin=${distanceHelp.userLat.toFixed(6)},${distanceHelp.userLng.toFixed(6)}&destination=${distanceHelp.storeLat.toFixed(6)},${distanceHelp.storeLng.toFixed(6)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#143056]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Lihat Selisih di Google Maps</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => requestGps(true).catch(() => {})}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Kunci Ulang GPS Akurat</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {cameraBlockedHelp && (
             <div className="rounded-xl border border-red-200 bg-white p-3.5 text-xs font-normal text-slate-700 space-y-2.5">

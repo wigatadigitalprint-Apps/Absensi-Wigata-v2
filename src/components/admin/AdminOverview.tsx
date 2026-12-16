@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Clock, AlertTriangle, Users, FileClock, QrCode } from 'lucide-react';
+import { CheckCircle2, Clock, AlertTriangle, Users, FileClock, QrCode, MapPin } from 'lucide-react';
+import { isDefaultStoreCoords } from '../../lib/geolocation';
 import { formatIndonesianDate } from '../../lib/utils';
 import type { AttendanceRecord, LeaveRequest, StoreSettings, UserProfile } from '../../types';
 
@@ -52,6 +53,27 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
   return (
     <div className="space-y-6">
+      {storeSettings && isDefaultStoreCoords(storeSettings.latitude, storeSettings.longitude) && (
+        <div className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 sm:flex-row sm:items-center">
+          <div className="flex items-start gap-2.5">
+            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <p className="font-bold">Lokasi GPS toko belum diatur (masih titik default Jakarta)</p>
+              <p className="mt-0.5 text-amber-900">
+                Segera perbarui koordinat asli Wigata Digitalprint agar karyawan dapat melakukan absensi QR tanpa kendala di luar lokasi.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="inline-flex min-h-[38px] items-center justify-center rounded-xl bg-[#0B1F3A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#143056] whitespace-nowrap shrink-0"
+          >
+            Atur Lokasi Toko
+          </button>
+        </div>
+      )}
+
       {/* Top Hero Strip */}
       <div className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 sm:flex-row sm:items-center">
         <div>

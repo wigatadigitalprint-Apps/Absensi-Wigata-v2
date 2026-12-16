@@ -102,6 +102,11 @@ export function initPWA(): void {
         notify();
         if (registration) {
           void registration.update().catch(() => {});
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              void registration.update().catch(() => {});
+            }
+          });
         }
       },
     });

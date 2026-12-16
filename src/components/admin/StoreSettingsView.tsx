@@ -1,10 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Crosshair, Save, Clock, MapPin, Search, ExternalLink, Link2 } from 'lucide-react';
+import { Crosshair, Save, Clock, MapPin, Search, ExternalLink, Link2, AlertTriangle, Navigation } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { reverseGeocodeAddress, searchGeocodeAddress, type SearchAddressItem } from '../../lib/geocode';
-import { getBestEffortPosition, parseGoogleMapsCoordinates } from '../../lib/geolocation';
-import { generateStoreQrToken, parseFriendlyError, sha256Hex } from '../../lib/utils';
+import {
+  getBestEffortPosition,
+  isDefaultStoreCoords,
+  isGoogleMapsShareUrl,
+  parseGoogleMapsCoordinates,
+} from '../../lib/geolocation';
+import {
+  generateStoreQrToken,
+  haversineDistanceMeters,
+  parseFriendlyError,
+  sha256Hex,
+} from '../../lib/utils';
 import type { StoreSettings } from '../../types';
 
 interface StoreSettingsViewProps {
@@ -32,6 +42,13 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   const [searchResults, setSearchResults] = useState<SearchAddressItem[]>([]);
 
   const [locating, setLocating] = useState(false);
+  const [resolvingLink, setResolvingLink] = useState(false);
+  const [testingDistance, setTestingDistance] = useState(false);
+  const [distanceTestResult, setDistanceTestResult] = useState<{
+    distanceMeters: number;
+    accuracy: number;
+    withinRadius: boolean;
+  } | null>(null);
   const [liveAccuracy, setLiveAccuracy] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -97,7 +114,39 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
   };
 
   const handleApplyMapsLink = async () => {
-    const parsed = parseGoogleMapsCoordinates(mapsLinkInput);
+    setMessage(null);
+    let parsed = parseGoogleMapsCoordinates(mapsLinkInput);
+
+    if (!parsed && isGoogleMapsShareUrl(mapsLinkInput)) {
+      setResolvingLink(true);
+      try {
+        const res = await fetch(
+          `/api/maps/resolve?url=${encodeURIComponent(mapsLinkInput.trim())}`,
+          { cache: 'no-store' }
+        );
+        const contentType = res.headers.get('content-type') || '';
+        const raw = await res.text();
+        if (res.ok && contentType.includes('application/json') && raw) {
+          const data = JSON.parse(raw) as { latitude?: number; longitude?: number; error?: string };
+          if (typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+            parsed = { lat: data.latitude, lng: data.longitude };
+          }
+        }
+      } catch {
+        // Handled below
+      } finally {
+        setResolvingLink(false);
+      }
+
+      if (!parsed) {
+        setMessage({
+          type: 'err',
+          text: 'Link pendek Google Maps (maps.app.goo.gl) belum terbaca langsung. Buka link tersebut sebentar di browser lalu salin URL panjang yang mengandung @lat,lng, atau ketik langsung koordinat misal: -7.795580, 110.369490',
+        });
+        return;
+      }
+    }
+
     if (!parsed) {
       setMessage({
         type: 'err',
@@ -105,9 +154,11 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
       });
       return;
     }
+
     setLatitude(parsed.lat.toFixed(6));
     setLongitude(parsed.lng.toFixed(6));
     setLiveAccuracy(null);
+    setDistanceTestResult(null);
     setMapsLinkInput('');
     const resolved = await reverseLookupAddress(parsed.lat, parsed.lng);
     setMessage({
@@ -116,6 +167,34 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
         ? `Titik koordinat & alamat berhasil diterapkan dari Google Maps (${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}). Periksa peta di bawah lalu klik Simpan Pengaturan.`
         : `Koordinat berhasil diterapkan (${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}). Klik Simpan Pengaturan.`,
     });
+  };
+
+  const handleTestAdminDistance = async () => {
+    const targetLat = Number(latitude);
+    const targetLng = Number(longitude);
+    const maxRadius = Number(radiusMeters) || 100;
+    if (!Number.isFinite(targetLat) || !Number.isFinite(targetLng)) {
+      setMessage({ type: 'err', text: 'Isi Latitude & Longitude toko terlebih dahulu.' });
+      return;
+    }
+    setTestingDistance(true);
+    setMessage(null);
+    try {
+      const fix = await getBestEffortPosition({ targetAccuracyMeters: 25, timeoutMs: 12000 });
+      const dist = haversineDistanceMeters(fix.lat, fix.lng, targetLat, targetLng);
+      setDistanceTestResult({
+        distanceMeters: dist,
+        accuracy: fix.accuracy,
+        withinRadius: dist <= maxRadius,
+      });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menguji jarak GPS HP.',
+      });
+    } finally {
+      setTestingDistance(false);
+    }
   };
 
   const handleSearchAddress = async () => {
@@ -261,6 +340,18 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
         </p>
       </div>
 
+      {hasValidPreviewCoords && isDefaultStoreCoords(parsedLat, parsedLng) && (
+        <div className="flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div>
+            <p className="font-bold">Koordinat toko masih menggunakan titik default Jakarta (-6.200000, 106.816666)</p>
+            <p className="mt-0.5 text-amber-900">
+              Jika belum diubah ke lokasi toko Wigata Digitalprint yang asli, karyawan akan ditolak karena dianggap di luar lokasi. Klik <strong>Ambil GPS Akurat Sekarang</strong> di depan pintu toko atau tempel link Google Maps toko lalu klik <strong>Simpan Pengaturan</strong>.
+            </p>
+          </div>
+        </div>
+      )}
+
       {message && (
         <div
           className={`rounded-xl border px-4 py-3 text-sm font-medium ${
@@ -309,16 +400,17 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
                   type="text"
                   value={mapsLinkInput}
                   onChange={(e) => setMapsLinkInput(e.target.value)}
-                  placeholder="https://www.google.com/maps/@-6.200,106.816,19z atau -6.200, 106.816"
+                  placeholder="https://maps.app.goo.gl/... atau -6.200, 106.816"
                   className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
                 <button
                   type="button"
+                  disabled={resolvingLink}
                   onClick={handleApplyMapsLink}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
                   <Link2 className="h-3.5 w-3.5" />
-                  <span>Terapkan</span>
+                  <span>{resolvingLink ? 'Membaca...' : 'Terapkan'}</span>
                 </button>
               </div>
             </div>
@@ -437,27 +529,54 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
 
           {/* Visual Pin Map Verification */}
           {hasValidPreviewCoords && (
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
-              <div className="flex items-center justify-between border-b border-slate-200 bg-white px-3.5 py-2 text-xs">
-                <span className="font-semibold text-slate-700">
-                  Pratinjau Titik Peta ({parsedLat.toFixed(5)}, {parsedLng.toFixed(5)})
-                </span>
-                <a
-                  href={googleMapsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 font-semibold text-[#0B1F3A] hover:underline"
-                >
-                  <span>Cek di Google Maps</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+            <div className="space-y-2.5">
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    Pratinjau Titik Peta ({parsedLat.toFixed(5)}, {parsedLng.toFixed(5)})
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={testingDistance}
+                      onClick={handleTestAdminDistance}
+                      className="inline-flex items-center gap-1 font-semibold text-red-600 hover:underline disabled:opacity-60"
+                    >
+                      <Navigation className="h-3.5 w-3.5" />
+                      <span>{testingDistance ? 'Menguji GPS...' : 'Tes Jarak HP Saya'}</span>
+                    </button>
+                    <a
+                      href={googleMapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#0B1F3A] hover:underline"
+                    >
+                      <span>Cek di Google Maps</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                </div>
+                <iframe
+                  title="Pratinjau Peta Toko Wigata Digitalprint"
+                  src={osmEmbedUrl}
+                  className="h-48 w-full border-0"
+                  loading="lazy"
+                />
               </div>
-              <iframe
-                title="Pratinjau Peta Toko Wigata Digitalprint"
-                src={osmEmbedUrl}
-                className="h-48 w-full border-0"
-                loading="lazy"
-              />
+              {distanceTestResult && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                    distanceTestResult.withinRadius
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-red-200 bg-red-50 text-red-900'
+                  }`}
+                >
+                  Hasil tes GPS perangkat ini ke titik toko: <strong>{distanceTestResult.distanceMeters} meter</strong> (akurasi ±{distanceTestResult.accuracy}m) —{' '}
+                  {distanceTestResult.withinRadius
+                    ? 'MASUK dalam radius absensi.'
+                    : `DI LUAR radius (${radiusMeters} m). Sesuaikan titik toko atau perbesar radius lalu Simpan Pengaturan.`}
+                </div>
+              )}
             </div>
           )}
         </div>
