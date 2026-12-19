@@ -25,10 +25,16 @@ import {
 } from '../../lib/geolocation';
 import {
   fetchAuthoritativeJakartaClock,
+  fetchWithTimeout,
   isBackendApiAvailable,
   parseTimeToSeconds,
 } from '../../lib/serverClock';
-import { haversineDistanceMeters, parseFriendlyError, sha256Hex } from '../../lib/utils';
+import {
+  getJakartaDateKey,
+  haversineDistanceMeters,
+  parseFriendlyError,
+  sha256Hex,
+} from '../../lib/utils';
 import type { AttendanceRecord, StoreSettings, UserProfile } from '../../types';
 
 interface QrScannerViewProps {
@@ -173,7 +179,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     if (
       !forceFresh &&
       cached &&
-      cached.accuracy <= 85 &&
+      cached.accuracy <= 120 &&
       Date.now() - cached.timestamp < 30000
     ) {
       return cached;
@@ -184,9 +190,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     setGpsError(null);
     try {
       const fix = await getBestEffortPosition({
-        targetAccuracyMeters: 30,
-        settleMs: 1100,
-        timeoutMs: 5500,
+        targetAccuracyMeters: 35,
+        settleMs: 350,
+        timeoutMs: 2600,
+        storeTarget: storeSettings
+          ? {
+              lat: Number(storeSettings.latitude),
+              lng: Number(storeSettings.longitude),
+              radiusMeters: Number(storeSettings.radiusMeters) || 100,
+            }
+          : undefined,
         onProgress: (progressFix) => {
           setLiveGpsAccuracy(progressFix.accuracy);
           coordsRef.current = progressFix;
@@ -204,7 +217,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     } finally {
       setGpsLoading(false);
     }
-  }, []);
+  }, [storeSettings]);
 
   const refreshPermissionStates = useCallback(async () => {
     // Eagerly probe backend API status so scan submit never waits on discovery
@@ -274,29 +287,44 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     async (
       uid: string,
       cleanPayload: string,
-      freshCoords: GeoFix
+      gpsOrPromise: GeoFix | Promise<GeoFix>
     ): Promise<{ ok: boolean; text: string }> => {
+      const optimisticDateKey = getJakartaDateKey();
+      let freshCoords: GeoFix;
       let userSnap;
       let settingsSnap;
       let clock;
       let incomingHash;
+      let optimisticAttendanceSnap;
+
+      const readFirestoreDoc = async (path: string) => {
+        const parts = path.split('/');
+        try {
+          return await getDoc(doc(db, parts[0], parts[1]));
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.GET, path);
+          } catch (wrapped) {
+            throw new Error(parseFriendlyError(wrapped));
+          }
+        }
+      };
 
       try {
-        [userSnap, settingsSnap, clock, incomingHash] = await Promise.all([
-          getDoc(doc(db, 'users', uid)),
-          getDoc(doc(db, 'storeSettings', 'main')),
-          fetchAuthoritativeJakartaClock(),
-          sha256Hex(cleanPayload),
-        ]);
+        [freshCoords, userSnap, settingsSnap, clock, incomingHash, optimisticAttendanceSnap] =
+          await Promise.all([
+            Promise.resolve(gpsOrPromise),
+            readFirestoreDoc(`users/${uid}`),
+            readFirestoreDoc('storeSettings/main'),
+            fetchAuthoritativeJakartaClock(),
+            sha256Hex(cleanPayload),
+            readFirestoreDoc(`attendance/${uid}_${optimisticDateKey}`),
+          ]);
       } catch (err) {
-        const fallbackMsg =
-          err instanceof Error ? err.message : 'Gagal membaca data verifikasi dari server.';
-        try {
-          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
-        } catch (wrapped) {
-          return { ok: false, text: parseFriendlyError(wrapped) };
-        }
-        return { ok: false, text: fallbackMsg };
+        return {
+          ok: false,
+          text: parseFriendlyError(err) || 'Gagal membaca data verifikasi dari server.',
+        };
       }
 
       if (!userSnap || !userSnap.exists()) {
@@ -386,14 +414,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       const attendanceDocId = `${uid}_${clock.dateKey}`;
       const attendanceRef = doc(db, 'attendance', attendanceDocId);
 
-      let existingSnap;
-      try {
-        existingSnap = await getDoc(attendanceRef);
-      } catch (err) {
+      let existingSnap = clock.dateKey === optimisticDateKey ? optimisticAttendanceSnap : undefined;
+      if (!existingSnap) {
         try {
-          handleFirestoreError(err, OperationType.GET, `attendance/${attendanceDocId}`);
-        } catch (wrapped) {
-          return { ok: false, text: parseFriendlyError(wrapped) };
+          existingSnap = await getDoc(attendanceRef);
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.GET, `attendance/${attendanceDocId}`);
+          } catch (wrapped) {
+            return { ok: false, text: parseFriendlyError(wrapped) };
+          }
         }
       }
 
@@ -485,23 +515,24 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       if (processingRef.current || !firebaseUser || !cleanPayload) return;
       processingRef.current = true;
       setSubmitting(true);
-      setSubmittingStage('Mengunci lokasi GPS...');
+      setSubmittingStage('Memverifikasi lokasi & absensi...');
       setDistanceHelp(null);
       setResult(null);
 
       try {
         stopCamera();
 
-        const [freshCoords, hasBackendApi] = await Promise.all([
-          requestGps(false),
+        const gpsPromise = requestGps(false);
+        const [hasBackendApi, rawToken] = await Promise.all([
           isBackendApiAvailable(),
+          firebaseUser.getIdToken(),
         ]);
-
-        setSubmittingStage('Mencatat absensi di server...');
 
         let backendResultHandled = false;
         if (hasBackendApi) {
-          const rawToken = await firebaseUser.getIdToken();
+          const freshCoords = await gpsPromise;
+          setSubmittingStage('Mencatat absensi di server...');
+
           const idToken = rawToken.replace(/[\r\n\s]+/g, '');
           if (!idToken) {
             throw new Error('Sesi login tidak valid. Silakan keluar lalu login ulang.');
@@ -514,26 +545,29 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           const scanUrl = `${origin}/api/attendance/scan`;
 
           try {
-            const res = await fetch(scanUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
+            const res = await fetchWithTimeout(
+              scanUrl,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  qrPayload: cleanPayload,
+                  latitude: freshCoords.lat,
+                  longitude: freshCoords.lng,
+                  accuracy: freshCoords.accuracy,
+                }),
               },
-              signal: AbortSignal.timeout(4500),
-              body: JSON.stringify({
-                qrPayload: cleanPayload,
-                latitude: freshCoords.lat,
-                longitude: freshCoords.lng,
-                accuracy: freshCoords.accuracy,
-              }),
-            });
+              2500
+            );
 
             const contentType = res.headers.get('content-type') || '';
             const rawText = await res.text();
             const isJson = contentType.includes('application/json');
 
-            if (res.status !== 404 && isJson && rawText) {
+            if (res.status !== 404 && res.status < 500 && isJson && rawText) {
               const data = JSON.parse(rawText) as ScanApiResponse;
               backendResultHandled = true;
               if (!res.ok) {
@@ -571,7 +605,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           const firestoreResult = await submitAttendanceViaFirestore(
             firebaseUser.uid,
             cleanPayload,
-            freshCoords
+            gpsPromise
           );
           setResult(firestoreResult);
           if (firestoreResult.ok) {
@@ -626,17 +660,49 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     let stream: MediaStream | null = null;
     let lastError: unknown = null;
 
+    const getUserMediaWithTimeout = (
+      constraints: MediaStreamConstraints,
+      ms = 4500
+    ): Promise<MediaStream> => {
+      return new Promise<MediaStream>((resolve, reject) => {
+        let finished = false;
+        const timer = window.setTimeout(() => {
+          if (finished) return;
+          finished = true;
+          reject(new DOMException('Kamera tidak merespons tepat waktu.', 'TimeoutError'));
+        }, ms);
+
+        navigator.mediaDevices
+          .getUserMedia(constraints)
+          .then((s) => {
+            if (finished) {
+              s.getTracks().forEach((t) => t.stop());
+              return;
+            }
+            finished = true;
+            window.clearTimeout(timer);
+            resolve(s);
+          })
+          .catch((err) => {
+            if (finished) return;
+            finished = true;
+            window.clearTimeout(timer);
+            reject(err);
+          });
+      });
+    };
+
     const constraintsList: MediaStreamConstraints[] = explicitDeviceId
       ? [{ video: { deviceId: { exact: explicitDeviceId } }, audio: false }]
       : [
           { video: { facingMode: { ideal: targetFacing } }, audio: false },
-          { video: { facingMode: targetFacing }, audio: false },
           { video: true, audio: false },
         ];
 
+    const camTimeoutMs = cameraPermState === 'granted' ? 6000 : 15000;
     for (const constraints of constraintsList) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        stream = await getUserMediaWithTimeout(constraints, camTimeoutMs);
         break;
       } catch (err) {
         lastError = err;
@@ -644,7 +710,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         if (
           errName === 'NotAllowedError' ||
           errName === 'PermissionDeniedError' ||
-          errName === 'SecurityError'
+          errName === 'SecurityError' ||
+          errName === 'TimeoutError'
         ) {
           break;
         }
@@ -654,15 +721,15 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     // Android 11 fallback: enumerate videoinput devices directly if facingMode failed
     if (!stream) {
       const errName = lastError instanceof DOMException ? lastError.name : '';
-      const isPermErr =
+      const isFatalErr =
         errName === 'NotAllowedError' ||
         errName === 'PermissionDeniedError' ||
-        errName === 'SecurityError';
-      if (!isPermErr && navigator.mediaDevices.enumerateDevices) {
+        errName === 'SecurityError' ||
+        errName === 'TimeoutError';
+      if (!isFatalErr && navigator.mediaDevices.enumerateDevices) {
         try {
           const allDevices = await navigator.mediaDevices.enumerateDevices();
-          const cams = allDevices.filter((d) => d.kind === 'videoinput' && d.deviceId);
-          // Prefer rear cameras for 'environment'
+          const cams = allDevices.filter((d) => d.kind === 'videoinput' && d.deviceId).slice(0, 3);
           const ordered =
             targetFacing === 'environment'
               ? [...cams].sort((a, b) => {
@@ -674,10 +741,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
           for (const cam of ordered) {
             try {
-              stream = await navigator.mediaDevices.getUserMedia({
-                video: { deviceId: { exact: cam.deviceId } },
-                audio: false,
-              });
+              stream = await getUserMediaWithTimeout(
+                { video: { deviceId: { exact: cam.deviceId } }, audio: false },
+                3500
+              );
               break;
             } catch (devErr) {
               lastError = devErr;
@@ -744,12 +811,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       const caps = (videoTrack.getCapabilities?.() ?? {}) as { torch?: boolean };
       setTorchSupported(Boolean(caps.torch));
     }
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
-    } catch {
-      // ignore
-    }
 
     setCameraActive(true);
 
@@ -794,7 +855,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     await tryPlay();
     window.setTimeout(() => {
       setCameraStarting(false);
-    }, 900);
+    }, 600);
+
+    // Enumerate camera lenses asynchronously so video preview starts instantly
+    if (navigator.mediaDevices.enumerateDevices) {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+        })
+        .catch(() => {});
+    }
 
     let detector: BarcodeDetectorLike | null = null;
     if (typeof window !== 'undefined' && typeof window.BarcodeDetector === 'function') {
@@ -931,8 +1002,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         }
       }
 
-      for (const maxDim of [960, 1600, 2400]) {
-        const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+      const maxNatural = Math.max(naturalW, naturalH);
+      const dims = Array.from(
+        new Set([960, 1600, 2400].map((d) => Math.min(d, maxNatural)).filter((d) => d > 0))
+      );
+      for (const maxDim of dims) {
+        const scale = Math.min(1, maxDim / maxNatural);
         const w = Math.max(1, Math.floor(naturalW * scale));
         const h = Math.max(1, Math.floor(naturalH * scale));
         canvas.width = w;
@@ -947,6 +1022,22 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     };
 
     if (typeof createImageBitmap === 'function') {
+      // Fast hardware-downscaled 1000px decode first so 12MP-48MP Android photos finish in <100ms
+      try {
+        const fastBitmap = await createImageBitmap(file, {
+          resizeWidth: 1000,
+          resizeQuality: 'medium',
+        } as ImageBitmapOptions);
+        try {
+          const fastRes = await drawAndDecode(fastBitmap, fastBitmap.width, fastBitmap.height);
+          if (fastRes) return fastRes;
+        } finally {
+          fastBitmap.close();
+        }
+      } catch {
+        // Browser may not support resizeWidth option — fall through
+      }
+
       try {
         const bitmap = await createImageBitmap(file);
         try {

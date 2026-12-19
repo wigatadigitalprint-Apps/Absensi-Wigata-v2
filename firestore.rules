@@ -237,9 +237,23 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/storeSettings/main).data.qrEnabled == true;
     }
 
+    function isOwnAttendanceDocId(attendanceId) {
+      return isSignedIn()
+        && attendanceId.size() == request.auth.uid.size() + 11
+        && attendanceId[0:request.auth.uid.size() + 1] == (request.auth.uid + '_')
+        && attendanceId[request.auth.uid.size() + 1:attendanceId.size()].matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
     // 3. Attendance Collection
     match /attendance/{attendanceId} {
-      allow get: if isValidAttendanceDocId(attendanceId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow get: if isValidAttendanceDocId(attendanceId) && (
+        isAdmin() || (
+          isSignedIn() && (
+            (resource == null && isOwnAttendanceDocId(attendanceId)) ||
+            (resource != null && existing().userId == request.auth.uid)
+          )
+        )
+      );
       allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow create: if isValidAttendanceDocId(attendanceId)
         && isValidAttendanceRecord(incoming())

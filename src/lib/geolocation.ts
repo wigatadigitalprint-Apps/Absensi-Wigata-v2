@@ -10,7 +10,19 @@ export interface GeoOptions {
   targetAccuracyMeters?: number;
   settleMs?: number;
   timeoutMs?: number;
+  storeTarget?: { lat: number; lng: number; radiusMeters: number };
   onProgress?: (fix: GeoFix) => void;
+}
+
+function quickDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
 export function isDefaultStoreCoords(lat?: number | null, lng?: number | null): boolean {
@@ -54,8 +66,8 @@ export function subscribeRealtimePosition(
     },
     {
       enableHighAccuracy: true,
-      maximumAge: 5000,
-      timeout: 10000,
+      maximumAge: 10000,
+      timeout: 8000,
     }
   );
 
@@ -69,9 +81,11 @@ export function subscribeRealtimePosition(
 }
 
 /**
- * Fast high-accuracy Android & mobile geolocation helper using watchPosition.
- * Resolves immediately at targetAccuracyMeters, or settles quickly (1.2s) once
- * a usable fresh fix (<= 85m) arrives instead of waiting for the full timeout.
+ * Ultra-fast Android geolocation helper.
+ * - Uses recent FusedLocation (maximumAge: 15s) to avoid cold 10-second waits.
+ * - Resolves IMMEDIATELY (0ms extra wait) if accuracy <= targetAccuracyMeters
+ *   OR if the fix is already within storeTarget.radiusMeters.
+ * - Races a network fallback after 1.8s so indoor Android devices never stall.
  */
 export async function getBestEffortPosition(options: GeoOptions = {}): Promise<GeoFix> {
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -82,9 +96,10 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
     throw new Error('Akses GPS memerlukan koneksi HTTPS yang aman.');
   }
 
-  const targetAccuracy = options.targetAccuracyMeters ?? 30;
-  const settleMs = options.settleMs ?? 1200;
-  const timeoutMs = options.timeoutMs ?? 6000;
+  const targetAccuracy = options.targetAccuracyMeters ?? 35;
+  const settleMs = options.settleMs ?? 350;
+  const timeoutMs = options.timeoutMs ?? 2600;
+  const storeTarget = options.storeTarget;
 
   return new Promise<GeoFix>((resolve, reject) => {
     let settled = false;
@@ -94,6 +109,7 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
     let watchId: number | null = null;
     let timerId: number | null = null;
     let settleTimerId: number | null = null;
+    let raceTimerId: number | null = null;
 
     const cleanup = () => {
       if (watchId !== null) {
@@ -112,6 +128,10 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
         window.clearTimeout(settleTimerId);
         settleTimerId = null;
       }
+      if (raceTimerId !== null) {
+        window.clearTimeout(raceTimerId);
+        raceTimerId = null;
+      }
     };
 
     const finishSuccess = (fix: GeoFix) => {
@@ -128,44 +148,55 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
       reject(new Error(msg));
     };
 
+    const acceptCandidate = (pos: GeolocationPosition) => {
+      if (settled) return;
+      const now = Date.now();
+      const ageMs = pos.timestamp ? Math.max(0, now - pos.timestamp) : 0;
+      const isFresh = ageMs <= 30000;
+      const acc = Math.round(pos.coords.accuracy);
+
+      const fix: GeoFix = {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: acc,
+        source: acc <= 80 ? 'gps' : 'network',
+        timestamp: now,
+      };
+
+      if (!bestAnyFix || fix.accuracy < bestAnyFix.accuracy) {
+        bestAnyFix = fix;
+      }
+
+      if (isFresh && (!bestFreshFix || fix.accuracy < bestFreshFix.accuracy)) {
+        bestFreshFix = fix;
+        options.onProgress?.(fix);
+      } else if (!bestFreshFix && bestAnyFix === fix) {
+        options.onProgress?.(fix);
+      }
+
+      const insideStoreAlready =
+        storeTarget &&
+        Number.isFinite(storeTarget.lat) &&
+        Number.isFinite(storeTarget.lng) &&
+        !isDefaultStoreCoords(storeTarget.lat, storeTarget.lng) &&
+        quickDistanceMeters(fix.lat, fix.lng, storeTarget.lat, storeTarget.lng) <=
+          storeTarget.radiusMeters;
+
+      if (isFresh && (fix.accuracy <= targetAccuracy || insideStoreAlready)) {
+        finishSuccess(fix);
+        return;
+      }
+
+      if (settleTimerId === null) {
+        settleTimerId = window.setTimeout(() => {
+          const chosen = bestFreshFix || bestAnyFix;
+          if (chosen) finishSuccess(chosen);
+        }, settleMs);
+      }
+    };
+
     watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const now = Date.now();
-        const ageMs = pos.timestamp ? Math.max(0, now - pos.timestamp) : 0;
-        const isFresh = ageMs <= 25000;
-        const acc = Math.round(pos.coords.accuracy);
-
-        const fix: GeoFix = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: acc,
-          source: acc <= 80 ? 'gps' : 'network',
-          timestamp: now,
-        };
-
-        if (!bestAnyFix || fix.accuracy < bestAnyFix.accuracy) {
-          bestAnyFix = fix;
-        }
-
-        if (isFresh && (!bestFreshFix || fix.accuracy < bestFreshFix.accuracy)) {
-          bestFreshFix = fix;
-          options.onProgress?.(fix);
-        } else if (!bestFreshFix && bestAnyFix === fix) {
-          options.onProgress?.(fix);
-        }
-
-        if (isFresh && fix.accuracy <= targetAccuracy) {
-          finishSuccess(fix);
-          return;
-        }
-
-        if (isFresh && fix.accuracy <= 85 && settleTimerId === null) {
-          settleTimerId = window.setTimeout(() => {
-            const chosen = bestFreshFix || bestAnyFix;
-            if (chosen) finishSuccess(chosen);
-          }, settleMs);
-        }
-      },
+      acceptCandidate,
       (err) => {
         if (err && err.code === 1) {
           permissionDenied = true;
@@ -176,10 +207,26 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 3000,
+        maximumAge: 15000,
         timeout: timeoutMs,
       }
     );
+
+    // Parallel low-power network location race after 800ms if GPS satellite hasn't answered yet
+    raceTimerId = window.setTimeout(() => {
+      if (settled || bestFreshFix || permissionDenied) return;
+      navigator.geolocation.getCurrentPosition(
+        acceptCandidate,
+        () => {
+          // Wait for main timer
+        },
+        {
+          enableHighAccuracy: false,
+          maximumAge: 30000,
+          timeout: Math.max(1200, timeoutMs - 800),
+        }
+      );
+    }, 800);
 
     timerId = window.setTimeout(() => {
       if (settled) return;
@@ -224,8 +271,8 @@ export async function getBestEffortPosition(options: GeoOptions = {}): Promise<G
         },
         {
           enableHighAccuracy: false,
-          maximumAge: 10000,
-          timeout: 4500,
+          maximumAge: 30000,
+          timeout: 1200,
         }
       );
     }, timeoutMs);

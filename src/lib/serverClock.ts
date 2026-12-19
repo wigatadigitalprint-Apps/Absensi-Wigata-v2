@@ -8,6 +8,34 @@ export interface ServerClock {
 
 let cachedBackendStatus: 'unknown' | 'available' | 'unavailable' = 'unknown';
 
+/**
+ * Cross-browser fetch with timeout using AbortController (compatible with Chrome 66+ / Android 11).
+ * Avoids AbortSignal.timeout() which is missing in Chromium < 103.
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 2000
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const timerId = window.setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timerId);
+  }
+}
+
 export function formatJakartaClockFromDate(date: Date): Omit<ServerClock, 'source'> {
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
@@ -58,23 +86,18 @@ export async function isBackendApiAvailable(): Promise<boolean> {
     return cachedBackendStatus === 'available';
   }
   try {
-    const res = await fetch('/api/server-time', {
-      cache: 'no-store',
-      signal: AbortSignal.timeout(2500),
-    });
+    const res = await fetchWithTimeout('/api/server-time', { cache: 'no-store' }, 1600);
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       cachedBackendStatus = 'available';
       return true;
     }
-    if (res.status === 404 || !contentType.includes('application/json')) {
-      cachedBackendStatus = 'unavailable';
-      return false;
-    }
+    cachedBackendStatus = 'unavailable';
+    return false;
   } catch {
-    // Transient network error — keep status unknown so next call can retry
+    cachedBackendStatus = 'unavailable';
+    return false;
   }
-  return false;
 }
 
 /**
@@ -85,10 +108,7 @@ export async function isBackendApiAvailable(): Promise<boolean> {
 export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
   if (cachedBackendStatus !== 'unavailable') {
     try {
-      const apiRes = await fetch('/api/server-time', {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(2500),
-      });
+      const apiRes = await fetchWithTimeout('/api/server-time', { cache: 'no-store' }, 1800);
       const contentType = apiRes.headers.get('content-type') || '';
       if (apiRes.ok && contentType.includes('application/json')) {
         const raw = await apiRes.text();
@@ -108,11 +128,10 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
             source: 'api',
           };
         }
-      } else if (apiRes.status === 404 || !contentType.includes('application/json')) {
-        cachedBackendStatus = 'unavailable';
       }
+      cachedBackendStatus = 'unavailable';
     } catch {
-      // Fall through to HTTP Date header check
+      cachedBackendStatus = 'unavailable';
     }
   }
 
@@ -124,11 +143,11 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
   let dateHeader: string | null = null;
 
   try {
-    const headRes = await fetch(`${origin}/?_clock=${bust}`, {
-      method: 'HEAD',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(2500),
-    });
+    const headRes = await fetchWithTimeout(
+      `${origin}/?_clock=${bust}`,
+      { method: 'HEAD', cache: 'no-store' },
+      1800
+    );
     dateHeader = headRes.headers.get('date');
   } catch {
     // try GET fallback
@@ -136,11 +155,11 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
 
   if (!dateHeader) {
     try {
-      const getRes = await fetch(`${origin}/manifest.webmanifest?_clock=${bust}`, {
-        method: 'GET',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(2500),
-      });
+      const getRes = await fetchWithTimeout(
+        `${origin}/manifest.webmanifest?_clock=${bust}`,
+        { method: 'GET', cache: 'no-store' },
+        1800
+      );
       dateHeader = getRes.headers.get('date');
     } catch {
       // ignore
