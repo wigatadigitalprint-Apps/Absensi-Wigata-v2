@@ -25,6 +25,7 @@ import {
 } from '../../lib/geolocation';
 import {
   fetchAuthoritativeJakartaClock,
+  getCachedJakartaClock,
   parseTimeToSeconds,
 } from '../../lib/serverClock';
 import {
@@ -51,12 +52,45 @@ declare global {
   }
 }
 
+function playSuccessBeep(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1174.66, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.001, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.19);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.2);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 300);
+  } catch {
+    // Ignore audio errors on muted/restricted devices
+  }
+}
+
 function translateUnexpectedError(err: unknown, fallback: string): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Jaringan internet sedang offline. Aktifkan data seluler/WiFi lalu coba scan lagi.';
+  }
   const raw = err instanceof Error ? err.message : String(err || '');
   if (!raw) return fallback;
   const lower = raw.toLowerCase();
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network request failed')) {
+    return 'Koneksi internet terputus saat menghubungi server. Periksa sinyal lalu coba lagi.';
+  }
   if (lower.includes('expected pattern') || lower.includes('unexpected token') || lower.includes('json')) {
-    return 'Koneksi verifikasi menerima respon tidak valid dari browser/proxy. Buka aplikasi di tab Chrome penuh lalu muat ulang halaman dan coba scan lagi.';
+    return 'Server mengembalikan respon yang tidak dapat dibaca. Muat ulang halaman lalu coba kembali.';
   }
   return raw;
 }
@@ -95,7 +129,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   storeSettings,
   onScanSuccess,
 }) => {
-  const { firebaseUser } = useAuth();
+  const { firebaseUser, profile } = useAuth();
   const cameraInputId = useId();
   const galleryInputId = useId();
 
@@ -104,6 +138,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
   const processingRef = useRef(false);
+  const lastScanRef = useRef<{ payload: string; timestamp: number }>({ payload: '', timestamp: 0 });
   const coordsRef = useRef<GeoFix | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
@@ -500,7 +535,18 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const submitScannedQr = useCallback(
     async (qrPayload: string) => {
       const cleanPayload = qrPayload.trim();
-      if (processingRef.current || !firebaseUser || !cleanPayload) return;
+      if (!firebaseUser || !cleanPayload) return;
+
+      // Prevent the exact same QR/barcode from being submitted twice within 3 seconds
+      const nowMs = Date.now();
+      if (
+        lastScanRef.current.payload === cleanPayload &&
+        nowMs - lastScanRef.current.timestamp < 3000
+      ) {
+        return;
+      }
+      if (processingRef.current) return;
+      lastScanRef.current = { payload: cleanPayload, timestamp: nowMs };
       processingRef.current = true;
       setSubmitting(true);
       setSubmittingStage('Memverifikasi lokasi & absensi...');
@@ -510,16 +556,105 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       try {
         stopCamera();
 
+        // Fast-path: check against in-memory cached profile, storeSettings, server clock & warm GPS
+        const cachedClock = getCachedJakartaClock();
+        const cachedCoords = coordsRef.current;
+        const hasWarmGps = Boolean(
+          cachedCoords &&
+            cachedCoords.accuracy <= 120 &&
+            Date.now() - cachedCoords.timestamp < 30000
+        );
+
+        if (
+          profile &&
+          profile.isActive === true &&
+          storeSettings &&
+          storeSettings.qrEnabled === true &&
+          storeSettings.activeQrHash &&
+          cachedClock &&
+          hasWarmGps &&
+          cachedCoords &&
+          !todayAttendance?.checkOutAt
+        ) {
+          const incomingHash = await sha256Hex(cleanPayload);
+          if (incomingHash.toLowerCase() !== storeSettings.activeQrHash.trim().toLowerCase()) {
+            setResult({
+              ok: false,
+              text: 'Data QR Code tidak ditemukan atau sudah diganti. Gunakan QR resmi toko Wigata Digitalprint.',
+            });
+            return;
+          }
+
+          const storeLat = Number(storeSettings.latitude);
+          const storeLng = Number(storeSettings.longitude);
+          const radiusMeters = Number(storeSettings.radiusMeters) || 100;
+          const dist = haversineDistanceMeters(cachedCoords.lat, cachedCoords.lng, storeLat, storeLng);
+
+          if (Number.isFinite(storeLat) && Number.isFinite(storeLng) && dist <= radiusMeters) {
+            const isCheckIn = !todayAttendance || todayAttendance.dateKey !== cachedClock.dateKey;
+            const workStartStr = storeSettings.workStartTime || '08:30';
+            const workEndStr = storeSettings.workEndTime || '17:00';
+            const startSeconds = parseTimeToSeconds(workStartStr, 8, 30);
+            const endSeconds = parseTimeToSeconds(workEndStr, 17, 0);
+
+            playSuccessBeep();
+            if (isCheckIn) {
+              const isLate = cachedClock.totalSeconds > startSeconds;
+              const lateMinutes = isLate
+                ? Math.max(1, Math.ceil((cachedClock.totalSeconds - startSeconds) / 60))
+                : 0;
+              setResult({
+                ok: true,
+                text: isLate
+                  ? `${profile.name} — Absen Masuk tercatat pukul ${cachedClock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
+                  : `${profile.name} — Absen Masuk berhasil tepat waktu pukul ${cachedClock.timeWib} WIB.`,
+              });
+            } else {
+              const earlyLeave = cachedClock.totalSeconds < endSeconds;
+              setResult({
+                ok: true,
+                text: earlyLeave
+                  ? `${profile.name} — Absen Pulang tercatat pukul ${cachedClock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
+                  : `${profile.name} — Absen Pulang berhasil pukul ${cachedClock.timeWib} WIB. Terima kasih!`,
+              });
+            }
+
+            // Release UI immediately so next scan is never blocked; save to Firestore in background
+            setSubmitting(false);
+            processingRef.current = false;
+
+            void submitAttendanceViaFirestore(firebaseUser.uid, cleanPayload, cachedCoords)
+              .then((bgResult) => {
+                if (!bgResult.ok) {
+                  console.log('[Attendance background save failed]:', bgResult.text);
+                  setResult({ ok: false, text: bgResult.text });
+                } else {
+                  onScanSuccess();
+                }
+              })
+              .catch((bgErr) => {
+                console.log('[Attendance background save error]:', bgErr);
+                setResult({
+                  ok: false,
+                  text: translateUnexpectedError(bgErr, 'Gagal menyimpan absensi ke server.'),
+                });
+              });
+            return;
+          }
+        }
+
+        // Standard verified path (waits for fresh GPS/server clock if cache wasn't warm)
         const gpsPromise = requestGps(false);
         const firestoreResult = await submitAttendanceViaFirestore(
           firebaseUser.uid,
           cleanPayload,
           gpsPromise
         );
-        setResult(firestoreResult);
         if (firestoreResult.ok) {
+          playSuccessBeep();
           onScanSuccess();
         }
+        setResult(firestoreResult);
       } catch (err) {
         setResult({
           ok: false,
@@ -530,7 +665,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         processingRef.current = false;
       }
     },
-    [firebaseUser, onScanSuccess, requestGps, stopCamera, submitAttendanceViaFirestore]
+    [
+      firebaseUser,
+      onScanSuccess,
+      profile,
+      requestGps,
+      stopCamera,
+      storeSettings,
+      submitAttendanceViaFirestore,
+      todayAttendance,
+    ]
   );
 
   const openCameraStream = async (targetFacing: 'environment' | 'user', explicitDeviceId?: string) => {
@@ -601,8 +745,25 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     };
 
     const constraintsList: MediaStreamConstraints[] = explicitDeviceId
-      ? [{ video: { deviceId: { exact: explicitDeviceId } }, audio: false }]
+      ? [
+          {
+            video: {
+              deviceId: { exact: explicitDeviceId },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          },
+        ]
       : [
+          {
+            video: {
+              facingMode: { ideal: targetFacing },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          },
           { video: { facingMode: { ideal: targetFacing } }, audio: false },
           { video: true, audio: false },
         ];
@@ -787,7 +948,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     let scanningFrame = false;
     let frameCount = 0;
     scanTimerRef.current = window.setInterval(async () => {
-      if (scanningFrame || processingRef.current) return;
+      if (scanningFrame || processingRef.current || document.hidden) return;
       const vid = videoRef.current;
       if (!vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) return;
 
@@ -799,34 +960,48 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             const barcodes = await detector.detect(vid);
             const found = barcodes.find((b) => Boolean(b.rawValue));
             if (found?.rawValue) {
-              submitScannedQr(found.rawValue);
+              void submitScannedQr(found.rawValue);
               return;
             }
           } catch {
-            // Fall through to jsQR
+            // Fall through to centered qrbox jsQR decode
           }
         }
 
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const maxDim = frameCount % 4 === 0 ? 960 : 640;
-        const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
-        const w = Math.max(1, Math.floor(vid.videoWidth * scale));
-        const h = Math.max(1, Math.floor(vid.videoHeight * scale));
-        if (canvas.width !== w) canvas.width = w;
-        if (canvas.height !== h) canvas.height = h;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
 
-        ctx.drawImage(vid, 0, 0, w, h);
-        const qrText = decodeCanvasWithJsQr(canvas);
+        // Decode only the centered square qrbox (~68% of shorter side) for fast 16fps decoding;
+        // check full frame every 5th tick as fallback for off-center scans.
+        const useFullFrame = frameCount % 5 === 0;
+        if (useFullFrame) {
+          const maxDim = 640;
+          const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
+          const w = Math.max(1, Math.floor(vid.videoWidth * scale));
+          const h = Math.max(1, Math.floor(vid.videoHeight * scale));
+          if (canvas.width !== w) canvas.width = w;
+          if (canvas.height !== h) canvas.height = h;
+          ctx.drawImage(vid, 0, 0, w, h);
+        } else {
+          const cropSize = Math.floor(Math.min(vid.videoWidth, vid.videoHeight) * 0.68);
+          const sx = Math.floor((vid.videoWidth - cropSize) / 2);
+          const sy = Math.floor((vid.videoHeight - cropSize) / 2);
+          const outSize = Math.min(480, cropSize);
+          if (canvas.width !== outSize) canvas.width = outSize;
+          if (canvas.height !== outSize) canvas.height = outSize;
+          ctx.drawImage(vid, sx, sy, cropSize, cropSize, 0, 0, outSize, outSize);
+        }
+
+        const qrText = decodeCanvasWithJsQr(canvas, 'dontInvert', false);
         if (qrText) {
-          submitScannedQr(qrText);
+          void submitScannedQr(qrText);
         }
       } finally {
         scanningFrame = false;
       }
-    }, 110);
+    }, 60);
   };
 
   const handleManualSnapshotScan = async () => {

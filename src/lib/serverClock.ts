@@ -7,6 +7,26 @@ export interface ServerClock {
 }
 
 let cachedBackendStatus: 'unknown' | 'available' | 'unavailable' = 'unknown';
+let cachedServerBase: { epochMs: number; perfNowMs: number; source: 'api' | 'http-date' } | null = null;
+
+function rememberServerClock(epochMs: number, source: 'api' | 'http-date'): void {
+  if (Number.isFinite(epochMs)) {
+    cachedServerBase = { epochMs, perfNowMs: performance.now(), source };
+  }
+}
+
+/**
+ * Returns the latest synced authoritative server WIB clock offset from memory (0ms).
+ * Returns null if the server clock has never been synced in this session.
+ */
+export function getCachedJakartaClock(): ServerClock | null {
+  if (!cachedServerBase) return null;
+  const elapsed = Math.max(0, performance.now() - cachedServerBase.perfNowMs);
+  return {
+    ...formatJakartaClockFromDate(new Date(cachedServerBase.epochMs + elapsed)),
+    source: cachedServerBase.source,
+  };
+}
 
 /**
  * Cross-browser fetch with timeout using AbortController (compatible with Chrome 66+ / Android 11).
@@ -79,7 +99,7 @@ export function parseTimeToSeconds(hhmm: string, fallbackHour: number, fallbackM
 
 /**
  * Checks whether the Express `/api/*` backend is mounted on this origin.
- * Prevents firing POST `/api/attendance/scan` on static preview hosts that return 404.
+ * Prevents firing POST requests on static preview hosts (e.g., Netlify).
  */
 export async function isBackendApiAvailable(): Promise<boolean> {
   if (cachedBackendStatus !== 'unknown') {
@@ -88,13 +108,25 @@ export async function isBackendApiAvailable(): Promise<boolean> {
   try {
     const res = await fetchWithTimeout('/api/server-time', { cache: 'no-store' }, 1600);
     const contentType = res.headers.get('content-type') || '';
+    const bodyText = await res.text();
+    console.log('[API probe] /api/server-time status:', res.status, 'type:', contentType, 'body:', bodyText.slice(0, 120));
     if (res.ok && contentType.includes('application/json')) {
-      cachedBackendStatus = 'available';
-      return true;
+      try {
+        const parsed = JSON.parse(bodyText) as { epochMs?: number };
+        if (typeof parsed.epochMs === 'number') {
+          rememberServerClock(parsed.epochMs, 'api');
+        }
+        cachedBackendStatus = 'available';
+        return true;
+      } catch {
+        cachedBackendStatus = 'unavailable';
+        return false;
+      }
     }
     cachedBackendStatus = 'unavailable';
     return false;
-  } catch {
+  } catch (err) {
+    console.log('[API probe] /api/server-time unavailable:', err instanceof Error ? err.message : String(err));
     cachedBackendStatus = 'unavailable';
     return false;
   }
@@ -102,16 +134,21 @@ export async function isBackendApiAvailable(): Promise<boolean> {
 
 /**
  * Fetches authoritative WIB clock from Express `/api/server-time` when available,
- * or falls back cleanly to same-origin server HTTP `Date` header on static hosting.
+ * or falls back cleanly to same-origin server HTTP `Date` header on static hosting (Netlify).
  * Never uses the user's local phone clock.
  */
 export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Jaringan sedang offline. Periksa koneksi internet HP Anda.');
+  }
+
   if (cachedBackendStatus !== 'unavailable') {
     try {
       const apiRes = await fetchWithTimeout('/api/server-time', { cache: 'no-store' }, 1800);
       const contentType = apiRes.headers.get('content-type') || '';
+      const raw = await apiRes.text();
+      console.log('[ServerClock] /api/server-time status:', apiRes.status, 'body:', raw.slice(0, 120));
       if (apiRes.ok && contentType.includes('application/json')) {
-        const raw = await apiRes.text();
         const data = JSON.parse(raw) as {
           dateKey?: string;
           timeWib?: string;
@@ -119,18 +156,21 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
         };
         if (data.dateKey && data.timeWib) {
           cachedBackendStatus = 'available';
+          const epochMs = typeof data.epochMs === 'number' ? data.epochMs : Date.now();
+          rememberServerClock(epochMs, 'api');
           const [h, m, s] = data.timeWib.split(':').map(Number);
           return {
             dateKey: data.dateKey,
             timeWib: data.timeWib,
             totalSeconds: (h || 0) * 3600 + (m || 0) * 60 + (s || 0),
-            epochMs: typeof data.epochMs === 'number' ? data.epochMs : Date.now(),
+            epochMs,
             source: 'api',
           };
         }
       }
       cachedBackendStatus = 'unavailable';
-    } catch {
+    } catch (err) {
+      console.log('[ServerClock] /api/server-time fallback:', err instanceof Error ? err.message : String(err));
       cachedBackendStatus = 'unavailable';
     }
   }
@@ -149,8 +189,9 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
       1800
     );
     dateHeader = headRes.headers.get('date');
-  } catch {
-    // try GET fallback
+    console.log('[ServerClock] HEAD / status:', headRes.status, 'date:', dateHeader);
+  } catch (err) {
+    console.log('[ServerClock] HEAD / error:', err instanceof Error ? err.message : String(err));
   }
 
   if (!dateHeader) {
@@ -161,8 +202,9 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
         1800
       );
       dateHeader = getRes.headers.get('date');
-    } catch {
-      // ignore
+      console.log('[ServerClock] GET manifest status:', getRes.status, 'date:', dateHeader);
+    } catch (err) {
+      console.log('[ServerClock] GET manifest error:', err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -173,6 +215,7 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
   if (Number.isNaN(serverDate.getTime())) {
     throw new Error('Format waktu server tidak valid.');
   }
+  rememberServerClock(serverDate.getTime(), 'http-date');
   return {
     ...formatJakartaClockFromDate(serverDate),
     source: 'http-date',

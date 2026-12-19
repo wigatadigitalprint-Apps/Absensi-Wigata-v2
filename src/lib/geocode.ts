@@ -34,10 +34,15 @@ export async function reverseGeocodeAddress(lat: number, lng: number): Promise<s
         `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
       );
       const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const text = await res.text();
-        const data = text ? (JSON.parse(text) as { address?: string }) : {};
-        if (data.address) return data.address;
+      const text = await res.text();
+      console.log('[Geocode] reverse status:', res.status, 'body:', text.slice(0, 120));
+      if (res.ok && contentType.includes('application/json') && text) {
+        try {
+          const data = JSON.parse(text) as { address?: string };
+          if (data.address) return data.address;
+        } catch (parseErr) {
+          console.log('[Geocode] reverse JSON parse failed:', parseErr);
+        }
       }
     } catch {
       // Fall through to direct CORS Nominatim lookup
@@ -49,8 +54,9 @@ export async function reverseGeocodeAddress(lat: number, lng: number): Promise<s
       lat.toFixed(6)
     )}&lon=${encodeURIComponent(lng.toFixed(6))}&accept-language=id&addressdetails=1`;
     const directRes = await fetch(url);
-    if (directRes.ok) {
-      const text = await directRes.text();
+    const text = await directRes.text();
+    console.log('[Geocode] Nominatim reverse status:', directRes.status, 'body:', text.slice(0, 120));
+    if (directRes.ok && text) {
       const data = JSON.parse(text) as {
         display_name?: string;
         address?: Record<string, string>;
@@ -75,10 +81,15 @@ export async function searchGeocodeAddress(queryText: string): Promise<SearchAdd
     try {
       const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const text = await res.text();
-        const data = text ? (JSON.parse(text) as { results?: SearchAddressItem[]; error?: string }) : {};
-        if (res.ok) return data.results ?? [];
+      const text = await res.text();
+      console.log('[Geocode] search status:', res.status, 'body:', text.slice(0, 120));
+      if (contentType.includes('application/json') && text) {
+        try {
+          const data = JSON.parse(text) as { results?: SearchAddressItem[]; error?: string };
+          if (res.ok) return data.results ?? [];
+        } catch (parseErr) {
+          console.log('[Geocode] search JSON parse failed:', parseErr);
+        }
       }
     } catch {
       // Fall through to direct CORS Nominatim lookup
@@ -89,10 +100,11 @@ export async function searchGeocodeAddress(queryText: string): Promise<SearchAdd
     q
   )}&countrycodes=id&accept-language=id&limit=5`;
   const directRes = await fetch(directUrl);
+  const raw = await directRes.text();
+  console.log('[Geocode] Nominatim search status:', directRes.status, 'body:', raw.slice(0, 120));
   if (!directRes.ok) {
     throw new Error('Gagal mencari alamat dari layanan peta.');
   }
-  const raw = await directRes.text();
   const items = JSON.parse(raw) as Array<{
     display_name?: string;
     lat?: string;

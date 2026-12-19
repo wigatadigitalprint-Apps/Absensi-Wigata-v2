@@ -128,10 +128,15 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           );
           const contentType = res.headers.get('content-type') || '';
           const raw = await res.text();
+          console.log('[MapsResolve] status:', res.status, 'body:', raw.slice(0, 120));
           if (res.ok && contentType.includes('application/json') && raw) {
-            const data = JSON.parse(raw) as { latitude?: number; longitude?: number; error?: string };
-            if (typeof data.latitude === 'number' && typeof data.longitude === 'number') {
-              parsed = { lat: data.latitude, lng: data.longitude };
+            try {
+              const data = JSON.parse(raw) as { latitude?: number; longitude?: number; error?: string };
+              if (typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+                parsed = { lat: data.latitude, lng: data.longitude };
+              }
+            } catch (parseErr) {
+              console.log('[MapsResolve] JSON parse failed:', parseErr);
             }
           }
         }
