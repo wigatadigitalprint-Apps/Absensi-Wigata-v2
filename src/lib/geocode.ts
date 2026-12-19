@@ -1,3 +1,5 @@
+import { isBackendApiAvailable } from './serverClock';
+
 export interface SearchAddressItem {
   address: string;
   latitude: number;
@@ -22,22 +24,24 @@ function formatNominatimAddress(data: {
 
 /**
  * Reverse geocodes GPS coordinates to a readable Indonesian street address.
- * Uses backend `/api/geocode/reverse` first, with direct CORS Nominatim fallback
- * when running on static hosting.
+ * Uses backend `/api/geocode/reverse` first when available, with direct CORS Nominatim fallback
+ * when running on static hosting (e.g., Netlify).
  */
 export async function reverseGeocodeAddress(lat: number, lng: number): Promise<string> {
-  try {
-    const res = await fetch(
-      `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
-    );
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
-      const text = await res.text();
-      const data = text ? (JSON.parse(text) as { address?: string }) : {};
-      if (data.address) return data.address;
+  if (await isBackendApiAvailable()) {
+    try {
+      const res = await fetch(
+        `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
+      );
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const text = await res.text();
+        const data = text ? (JSON.parse(text) as { address?: string }) : {};
+        if (data.address) return data.address;
+      }
+    } catch {
+      // Fall through to direct CORS Nominatim lookup
     }
-  } catch {
-    // Fall through to direct CORS Nominatim lookup
   }
 
   try {
@@ -67,16 +71,18 @@ export async function searchGeocodeAddress(queryText: string): Promise<SearchAdd
   const q = queryText.trim();
   if (q.length < 3) return [];
 
-  try {
-    const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const text = await res.text();
-      const data = text ? (JSON.parse(text) as { results?: SearchAddressItem[]; error?: string }) : {};
-      if (res.ok) return data.results ?? [];
+  if (await isBackendApiAvailable()) {
+    try {
+      const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const text = await res.text();
+        const data = text ? (JSON.parse(text) as { results?: SearchAddressItem[]; error?: string }) : {};
+        if (res.ok) return data.results ?? [];
+      }
+    } catch {
+      // Fall through to direct CORS Nominatim lookup
     }
-  } catch {
-    // Fall through to direct CORS Nominatim lookup
   }
 
   const directUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(

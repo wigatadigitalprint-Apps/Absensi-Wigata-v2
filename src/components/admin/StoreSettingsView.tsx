@@ -9,6 +9,7 @@ import {
   isGoogleMapsShareUrl,
   parseGoogleMapsCoordinates,
 } from '../../lib/geolocation';
+import { isBackendApiAvailable } from '../../lib/serverClock';
 import {
   generateStoreQrToken,
   haversineDistanceMeters,
@@ -120,16 +121,18 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
     if (!parsed && isGoogleMapsShareUrl(mapsLinkInput)) {
       setResolvingLink(true);
       try {
-        const res = await fetch(
-          `/api/maps/resolve?url=${encodeURIComponent(mapsLinkInput.trim())}`,
-          { cache: 'no-store' }
-        );
-        const contentType = res.headers.get('content-type') || '';
-        const raw = await res.text();
-        if (res.ok && contentType.includes('application/json') && raw) {
-          const data = JSON.parse(raw) as { latitude?: number; longitude?: number; error?: string };
-          if (typeof data.latitude === 'number' && typeof data.longitude === 'number') {
-            parsed = { lat: data.latitude, lng: data.longitude };
+        if (await isBackendApiAvailable()) {
+          const res = await fetch(
+            `/api/maps/resolve?url=${encodeURIComponent(mapsLinkInput.trim())}`,
+            { cache: 'no-store' }
+          );
+          const contentType = res.headers.get('content-type') || '';
+          const raw = await res.text();
+          if (res.ok && contentType.includes('application/json') && raw) {
+            const data = JSON.parse(raw) as { latitude?: number; longitude?: number; error?: string };
+            if (typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+              parsed = { lat: data.latitude, lng: data.longitude };
+            }
           }
         }
       } catch {
