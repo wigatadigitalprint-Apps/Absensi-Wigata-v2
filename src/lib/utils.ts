@@ -96,23 +96,44 @@ export function parseFriendlyError(error: unknown): string {
       // ignore
     }
   }
-  if (raw.includes('auth/invalid-credential') || raw.includes('auth/wrong-password') || raw.includes('auth/user-not-found')) {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const combined = `${code} ${raw}`.toLowerCase();
+
+  if (combined.includes('auth/invalid-credential') || combined.includes('auth/wrong-password') || combined.includes('auth/user-not-found')) {
     return 'Email atau kata sandi salah. Periksa kembali kredensial Anda.';
   }
-  if (raw.includes('auth/email-already-in-use')) {
+  if (combined.includes('auth/email-already-in-use')) {
     return 'Email sudah terdaftar pada sistem.';
   }
-  if (raw.includes('auth/weak-password')) {
+  if (combined.includes('auth/weak-password')) {
     return 'Kata sandi terlalu lemah. Gunakan minimal 6 karakter.';
   }
-  if (raw.includes('auth/operation-not-allowed')) {
+  if (combined.includes('auth/operation-not-allowed')) {
     return 'Metode login Email/Password belum diaktifkan di Firebase Console.';
   }
-  if (raw.includes('auth/popup-closed-by-user')) {
+  if (combined.includes('auth/popup-closed-by-user')) {
     return 'Jendela login Google ditutup sebelum selesai.';
   }
-  if (raw.includes('Missing or insufficient permissions')) {
-    return 'Akses ditolak oleh aturan keamanan database. Pastikan Anda memiliki hak akses yang sesuai.';
+  if (combined.includes('unauthenticated') || combined.includes('auth/user-token-expired')) {
+    return 'Sesi login Anda sudah berakhir atau belum terautentikasi. Silakan keluar lalu login ulang.';
+  }
+  if (combined.includes('permission-denied') || combined.includes('missing or insufficient permissions')) {
+    return 'Akses ditolak oleh aturan keamanan database (permission-denied). Pastikan akun aktif, QR toko aktif, dan tanggal HP/server sesuai.';
+  }
+  if (combined.includes('invalid-argument')) {
+    return 'Format data absensi tidak valid (invalid-argument). Muat ulang halaman lalu coba scan ulang.';
+  }
+  if (combined.includes('failed-precondition')) {
+    return 'Kondisi penyimpanan database belum terpenuhi (failed-precondition). Muat ulang halaman lalu coba lagi.';
+  }
+  if (combined.includes('resource-exhausted')) {
+    return 'Batas kuota harian database tercapai sementara (resource-exhausted). Hubungi Admin.';
+  }
+  if (combined.includes('deadline-exceeded') || combined.includes('unavailable') || combined.includes('client is offline')) {
+    return 'Koneksi ke database sedang terputus atau sibuk. Periksa internet Anda lalu coba scan ulang.';
   }
   return raw;
 }

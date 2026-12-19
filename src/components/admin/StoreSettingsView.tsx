@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { Crosshair, Save, Clock, MapPin, Search, ExternalLink, Link2, AlertTriangle, Navigation } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { reverseGeocodeAddress, searchGeocodeAddress, type SearchAddressItem } from '../../lib/geocode';
@@ -280,7 +280,8 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
       } else {
         const token = generateStoreQrToken();
         const hash = await sha256Hex(token);
-        await setDoc(doc(db, 'storeSettings', 'main'), {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'storeSettings', 'main'), {
           storeName: storeName.trim().slice(0, 100),
           address: address.trim().slice(0, 250),
           latitude: lat,
@@ -295,7 +296,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           updatedAt: serverTimestamp(),
           updatedBy: adminUid,
         });
-        await setDoc(doc(db, 'storeSettings', 'qrSecret'), {
+        batch.set(doc(db, 'storeSettings', 'qrSecret'), {
           activeQrToken: token,
           qrEnabled: true,
           qrLabel: 'QR Resmi Toko Wigata Digitalprint',
@@ -303,6 +304,7 @@ export const StoreSettingsView: React.FC<StoreSettingsViewProps> = ({
           updatedAt: serverTimestamp(),
           updatedBy: adminUid,
         });
+        await batch.commit();
       }
       setMessage({ type: 'ok', text: 'Pengaturan toko, alamat GPS, dan jam kerja berhasil disimpan.' });
       onSaved();

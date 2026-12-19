@@ -22,15 +22,25 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  const [qrHashMismatch, setQrHashMismatch] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const loadQrSecret = async () => {
     setLoading(true);
     try {
-      const snap = await getDoc(doc(db, 'storeSettings', 'qrSecret'));
+      const [snap, mainSnap] = await Promise.all([
+        getDoc(doc(db, 'storeSettings', 'qrSecret')),
+        getDoc(doc(db, 'storeSettings', 'main')),
+      ]);
       if (snap.exists()) {
         const secretData = snap.data() as StoreQrSecret;
         setQrSecret(secretData);
+        const expectedHash = await sha256Hex(secretData.activeQrToken.trim());
+        const storedHash = mainSnap.exists()
+          ? String((mainSnap.data() as StoreSettings).activeQrHash || '').trim().toLowerCase()
+          : '';
+        setQrHashMismatch(!mainSnap.exists() || expectedHash.toLowerCase() !== storedHash);
+
         const url = await QRCode.toDataURL(secretData.activeQrToken, {
           width: 640,
           margin: 4,
@@ -40,6 +50,7 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
         setQrDataUrl(url);
       } else {
         setQrSecret(null);
+        setQrHashMismatch(false);
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, 'storeSettings/qrSecret');
@@ -61,8 +72,9 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
       const nextVersion = (qrSecret?.qrVersion ?? storeSettings?.qrVersion ?? 0) + 1;
 
       const mainSnap = await getDoc(doc(db, 'storeSettings', 'main'));
+      const batch = writeBatch(db);
       if (!mainSnap.exists()) {
-        await setDoc(doc(db, 'storeSettings', 'main'), {
+        batch.set(doc(db, 'storeSettings', 'main'), {
           storeName: 'Wigata Digitalprint',
           address: 'Jl. Percetakan Digitalprint No. 1',
           latitude: -6.2,
@@ -77,16 +89,7 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
           updatedAt: serverTimestamp(),
           updatedBy: adminUid,
         });
-        await setDoc(doc(db, 'storeSettings', 'qrSecret'), {
-          activeQrToken: newToken,
-          qrEnabled: true,
-          qrLabel: 'QR Resmi Toko Wigata Digitalprint',
-          qrVersion: nextVersion,
-          updatedAt: serverTimestamp(),
-          updatedBy: adminUid,
-        });
       } else {
-        const batch = writeBatch(db);
         batch.update(doc(db, 'storeSettings', 'main'), {
           activeQrHash: newHash,
           qrEnabled: true,
@@ -94,16 +97,16 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
           updatedAt: serverTimestamp(),
           updatedBy: adminUid,
         });
-        batch.set(doc(db, 'storeSettings', 'qrSecret'), {
-          activeQrToken: newToken,
-          qrEnabled: true,
-          qrLabel: 'QR Resmi Toko Wigata Digitalprint',
-          qrVersion: nextVersion,
-          updatedAt: serverTimestamp(),
-          updatedBy: adminUid,
-        });
-        await batch.commit();
       }
+      batch.set(doc(db, 'storeSettings', 'qrSecret'), {
+        activeQrToken: newToken,
+        qrEnabled: true,
+        qrLabel: 'QR Resmi Toko Wigata Digitalprint',
+        qrVersion: nextVersion,
+        updatedAt: serverTimestamp(),
+        updatedBy: adminUid,
+      });
+      await batch.commit();
 
       setConfirmRotate(false);
       setStatusMsg(`QR Code toko versi #${nextVersion} berhasil dibuat dan disimpan aman di Firestore.`);
@@ -111,6 +114,50 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
       onSettingsUpdated();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'storeSettings/qrSecret');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncQrHash = async () => {
+    if (!qrSecret) return;
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      const syncedHash = await sha256Hex(qrSecret.activeQrToken.trim());
+      const mainSnap = await getDoc(doc(db, 'storeSettings', 'main'));
+      if (!mainSnap.exists()) {
+        await setDoc(doc(db, 'storeSettings', 'main'), {
+          storeName: 'Wigata Digitalprint',
+          address: 'Jl. Percetakan Digitalprint No. 1',
+          latitude: -6.2,
+          longitude: 106.816666,
+          radiusMeters: 100,
+          workStartTime: '08:30',
+          workEndTime: '17:00',
+          timezone: 'Asia/Jakarta',
+          activeQrHash: syncedHash,
+          qrEnabled: qrSecret.qrEnabled,
+          qrVersion: qrSecret.qrVersion,
+          updatedAt: serverTimestamp(),
+          updatedBy: adminUid,
+        });
+      } else {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'storeSettings', 'main'), {
+          activeQrHash: syncedHash,
+          qrEnabled: qrSecret.qrEnabled,
+          qrVersion: qrSecret.qrVersion,
+          updatedAt: serverTimestamp(),
+          updatedBy: adminUid,
+        });
+        await batch.commit();
+      }
+      setQrHashMismatch(false);
+      setStatusMsg('Hash validasi QR berhasil disinkronkan dengan poster QR aktif tanpa mengganti kode QR.');
+      onSettingsUpdated();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'storeSettings/main');
     } finally {
       setSaving(false);
     }
@@ -188,6 +235,23 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
           </button>
         </div>
       </div>
+
+      {qrHashMismatch && qrSecret && (
+        <div className="no-print flex flex-col justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 sm:flex-row sm:items-center">
+          <p className="font-semibold">
+            Peringatan: Hash validasi di pengaturan toko tidak cocok dengan poster QR aktif ini, sehingga karyawan akan ditolak saat scan.
+          </p>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleSyncQrHash}
+            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056] whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Sinkronkan Hash QR</span>
+          </button>
+        </div>
+      )}
 
       {statusMsg && (
         <div className="no-print rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">

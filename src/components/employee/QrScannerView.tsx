@@ -14,7 +14,7 @@ import {
   Flashlight,
   ScanLine,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
@@ -25,11 +25,9 @@ import {
 } from '../../lib/geolocation';
 import {
   fetchAuthoritativeJakartaClock,
-  getCachedJakartaClock,
   parseTimeToSeconds,
 } from '../../lib/serverClock';
 import {
-  getJakartaDateKey,
   haversineDistanceMeters,
   parseFriendlyError,
   sha256Hex,
@@ -138,7 +136,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
   const processingRef = useRef(false);
+  const startingCameraRef = useRef(false);
+  const cameraRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
   const lastScanRef = useRef<{ payload: string; timestamp: number }>({ payload: '', timestamp: 0 });
+  const processedSuccessRef = useRef<Set<string>>(new Set());
   const coordsRef = useRef<GeoFix | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
@@ -275,6 +277,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   }, [refreshPermissionStates]);
 
   const stopCamera = useCallback(() => {
+    cameraRequestIdRef.current += 1;
+    startingCameraRef.current = false;
     if (scanTimerRef.current !== null) {
       window.clearInterval(scanTimerRef.current);
       scanTimerRef.current = null;
@@ -291,6 +295,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
     if (videoRef.current) {
       videoRef.current.onloadedmetadata = null;
+      videoRef.current.oncanplay = null;
       videoRef.current.srcObject = null;
     }
     setTorchSupported(false);
@@ -301,8 +306,23 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   }, []);
 
   useEffect(() => {
-    return () => {
+    isMountedRef.current = true;
+    const handlePageHide = () => {
       stopCamera();
+      if (realtimeWatchStopRef.current) {
+        realtimeWatchStopRef.current();
+        realtimeWatchStopRef.current = null;
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener('pagehide', handlePageHide);
+      stopCamera();
+      if (realtimeWatchStopRef.current) {
+        realtimeWatchStopRef.current();
+        realtimeWatchStopRef.current = null;
+      }
     };
   }, [stopCamera]);
 
@@ -312,13 +332,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       cleanPayload: string,
       gpsOrPromise: GeoFix | Promise<GeoFix>
     ): Promise<{ ok: boolean; text: string }> => {
-      const optimisticDateKey = getJakartaDateKey();
+      console.log(`[ABSENSI 6/10] UID karyawan terdeteksi: ${uid}`);
       let freshCoords: GeoFix;
       let userSnap;
       let settingsSnap;
       let clock;
-      let incomingHash;
-      let optimisticAttendanceSnap;
+      let incomingHash: string;
 
       const readFirestoreDoc = async (path: string) => {
         const parts = path.split('/');
@@ -334,21 +353,23 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       };
 
       try {
-        [freshCoords, userSnap, settingsSnap, clock, incomingHash, optimisticAttendanceSnap] =
-          await Promise.all([
-            Promise.resolve(gpsOrPromise),
-            readFirestoreDoc(`users/${uid}`),
-            readFirestoreDoc('storeSettings/main'),
-            fetchAuthoritativeJakartaClock(),
-            sha256Hex(cleanPayload),
-            readFirestoreDoc(`attendance/${uid}_${optimisticDateKey}`),
-          ]);
+        [freshCoords, userSnap, settingsSnap, clock, incomingHash] = await Promise.all([
+          Promise.resolve(gpsOrPromise),
+          readFirestoreDoc(`users/${uid}`),
+          readFirestoreDoc('storeSettings/main'),
+          fetchAuthoritativeJakartaClock(),
+          sha256Hex(cleanPayload),
+        ]);
       } catch (err) {
         return {
           ok: false,
           text: parseFriendlyError(err) || 'Gagal membaca data verifikasi dari server.',
         };
       }
+
+      console.log(
+        `[ABSENSI 7/10] GPS berhasil diperoleh (akurasi ±${freshCoords.accuracy}m, sumber: ${freshCoords.source})`
+      );
 
       if (!userSnap || !userSnap.exists()) {
         return {
@@ -387,9 +408,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       if (incomingHash.toLowerCase() !== settings.activeQrHash.trim().toLowerCase()) {
         return {
           ok: false,
-          text: 'QR Code tidak valid atau sudah diganti. Gunakan QR resmi toko Wigata Digitalprint.',
+          text: 'QR Code tidak cocok atau sudah diganti. Pastikan memindai poster QR resmi toko Wigata Digitalprint.',
         };
       }
+      console.log('[ABSENSI 5/10] Token QR berhasil divalidasi (hash cocok)');
 
       const storeLat = Number(settings.latitude);
       const storeLng = Number(settings.longitude);
@@ -428,6 +450,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           text: `Lokasi Anda berjarak ${distanceMeters} meter dari titik toko (batas maksimal ${radiusMeters} meter)${accuracyHint}.${defaultHint}`,
         };
       }
+      console.log(
+        `[ABSENSI 8/10] Radius lokasi berhasil divalidasi (jarak ${distanceMeters}m / maks ${radiusMeters}m)`
+      );
 
       const workStartStr = settings.workStartTime || '08:30';
       const workEndStr = settings.workEndTime || '17:00';
@@ -436,98 +461,98 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       const attendanceDocId = `${uid}_${clock.dateKey}`;
       const attendanceRef = doc(db, 'attendance', attendanceDocId);
+      const safeUserName = String(userDoc.name || 'Karyawan').trim().slice(0, 100) || 'Karyawan';
+      const safeEmployeeCode = String(userDoc.employeeCode || '-').trim().slice(0, 30) || '-';
 
-      let existingSnap = clock.dateKey === optimisticDateKey ? optimisticAttendanceSnap : undefined;
-      if (!existingSnap) {
-        try {
-          existingSnap = await getDoc(attendanceRef);
-        } catch (err) {
-          try {
-            handleFirestoreError(err, OperationType.GET, `attendance/${attendanceDocId}`);
-          } catch (wrapped) {
-            return { ok: false, text: parseFriendlyError(wrapped) };
-          }
-        }
-      }
-
-      if (!existingSnap || !existingSnap.exists()) {
-        const isLate = clock.totalSeconds > startSeconds;
-        const lateMinutes = isLate
-          ? Math.max(1, Math.ceil((clock.totalSeconds - startSeconds) / 60))
-          : 0;
-        const status: 'hadir' | 'terlambat' = isLate ? 'terlambat' : 'hadir';
-
-        try {
-          await setDoc(attendanceRef, {
-            id: attendanceDocId,
-            userId: uid,
-            userName: String(userDoc.name || 'Karyawan').slice(0, 100),
-            employeeCode: String(userDoc.employeeCode || '-').slice(0, 30),
-            dateKey: clock.dateKey,
-            checkInAt: serverTimestamp(),
-            checkInTimeWib: clock.timeWib,
-            checkInLat: freshCoords.lat,
-            checkInLng: freshCoords.lng,
-            checkInDistanceMeters: distanceMeters,
-            status,
-            lateMinutes,
-            checkOutAt: null,
-            checkOutTimeWib: null,
-            checkOutLat: null,
-            checkOutLng: null,
-            checkOutDistanceMeters: null,
-            notes: '',
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          try {
-            handleFirestoreError(err, OperationType.CREATE, `attendance/${attendanceDocId}`);
-          } catch (wrapped) {
-            return { ok: false, text: parseFriendlyError(wrapped) };
-          }
-        }
-
-        return {
-          ok: true,
-          text:
-            status === 'terlambat'
-              ? `Absen Masuk tercatat pukul ${clock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
-              : `Absen Masuk berhasil tercatat tepat waktu pukul ${clock.timeWib} WIB.`,
-        };
-      }
-
-      const existingData = existingSnap.data() as AttendanceRecord;
-      if (existingData.checkOutAt !== null && existingData.checkOutAt !== undefined) {
-        return {
-          ok: false,
-          text: `Anda sudah mencatat Absen Masuk dan Absen Pulang untuk tanggal ${clock.dateKey}.`,
-        };
-      }
+      console.log(
+        `[ABSENSI 9/10] Proses penyimpanan Firestore dimulai (path: attendance/${attendanceDocId}, WIB: ${clock.timeWib})`
+      );
 
       try {
-        await updateDoc(attendanceRef, {
-          checkOutAt: serverTimestamp(),
-          checkOutTimeWib: clock.timeWib,
-          checkOutLat: freshCoords.lat,
-          checkOutLng: freshCoords.lng,
-          checkOutDistanceMeters: distanceMeters,
-          updatedAt: serverTimestamp(),
+        const txOutcome = await runTransaction(db, async (tx) => {
+          const existingSnap = await tx.get(attendanceRef);
+
+          if (!existingSnap.exists()) {
+            const isLate = clock.totalSeconds > startSeconds;
+            const lateMinutes = isLate
+              ? Math.max(1, Math.ceil((clock.totalSeconds - startSeconds) / 60))
+              : 0;
+            const status: 'hadir' | 'terlambat' = isLate ? 'terlambat' : 'hadir';
+
+            tx.set(attendanceRef, {
+              id: attendanceDocId,
+              userId: uid,
+              userName: safeUserName,
+              employeeCode: safeEmployeeCode,
+              dateKey: clock.dateKey,
+              checkInAt: serverTimestamp(),
+              checkInTimeWib: clock.timeWib,
+              checkInLat: freshCoords.lat,
+              checkInLng: freshCoords.lng,
+              checkInDistanceMeters: distanceMeters,
+              status,
+              lateMinutes,
+              checkOutAt: null,
+              checkOutTimeWib: null,
+              checkOutLat: null,
+              checkOutLng: null,
+              checkOutDistanceMeters: null,
+              notes: '',
+              updatedAt: serverTimestamp(),
+            });
+
+            return {
+              ok: true as const,
+              mode: 'check_in' as const,
+              text:
+                status === 'terlambat'
+                  ? `${safeUserName} — Absen Masuk tersimpan pukul ${clock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
+                  : `${safeUserName} — Absen Masuk berhasil tersimpan tepat waktu pukul ${clock.timeWib} WIB.`,
+            };
+          }
+
+          const existingData = existingSnap.data() as AttendanceRecord;
+          if (existingData.checkOutAt !== null && existingData.checkOutAt !== undefined) {
+            return {
+              ok: false as const,
+              mode: 'completed' as const,
+              text: `Anda sudah mencatat Absen Masuk dan Absen Pulang untuk tanggal ${clock.dateKey}.`,
+            };
+          }
+
+          tx.update(attendanceRef, {
+            checkOutAt: serverTimestamp(),
+            checkOutTimeWib: clock.timeWib,
+            checkOutLat: freshCoords.lat,
+            checkOutLng: freshCoords.lng,
+            checkOutDistanceMeters: distanceMeters,
+            updatedAt: serverTimestamp(),
+          });
+
+          const earlyLeave = clock.totalSeconds < endSeconds;
+          return {
+            ok: true as const,
+            mode: 'check_out' as const,
+            text: earlyLeave
+              ? `${safeUserName} — Absen Pulang tersimpan pukul ${clock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
+              : `${safeUserName} — Absen Pulang berhasil tersimpan pukul ${clock.timeWib} WIB. Terima kasih atas kerja keras Anda hari ini!`,
+          };
         });
+
+        if (txOutcome.ok) {
+          console.log(
+            `[ABSENSI 10/10] Firestore berhasil menyimpan data (${txOutcome.mode}, path: attendance/${attendanceDocId})`
+          );
+        }
+        return { ok: txOutcome.ok, text: txOutcome.text };
       } catch (err) {
+        console.error('[ABSENSI] Firestore transaction failed:', err);
         try {
-          handleFirestoreError(err, OperationType.UPDATE, `attendance/${attendanceDocId}`);
+          handleFirestoreError(err, OperationType.WRITE, `attendance/${attendanceDocId}`);
         } catch (wrapped) {
           return { ok: false, text: parseFriendlyError(wrapped) };
         }
       }
-
-      const earlyLeave = clock.totalSeconds < endSeconds;
-      return {
-        ok: true,
-        text: earlyLeave
-          ? `Absen Pulang tercatat pukul ${clock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
-          : `Absen Pulang berhasil tercatat pukul ${clock.timeWib} WIB. Terima kasih atas kerja keras Anda hari ini!`,
-      };
     },
     []
   );
@@ -535,127 +560,58 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const submitScannedQr = useCallback(
     async (qrPayload: string) => {
       const cleanPayload = qrPayload.trim();
-      if (!firebaseUser || !cleanPayload) return;
+      if (!firebaseUser) {
+        setResult({
+          ok: false,
+          text: 'Sesi login tidak ditemukan (unauthenticated). Silakan keluar lalu login ulang.',
+        });
+        return;
+      }
+      if (!cleanPayload) return;
 
-      // Prevent the exact same QR/barcode from being submitted twice within 3 seconds
+      console.log(`[ABSENSI 4/10] QR berhasil dibaca (panjang: ${cleanPayload.length} karakter)`);
+
+      const sessionKey = `${todayAttendance?.checkInTimeWib ? 'out' : 'in'}:${cleanPayload}`;
       const nowMs = Date.now();
       if (
-        lastScanRef.current.payload === cleanPayload &&
-        nowMs - lastScanRef.current.timestamp < 3000
+        processedSuccessRef.current.has(sessionKey) ||
+        (lastScanRef.current.payload === cleanPayload &&
+          nowMs - lastScanRef.current.timestamp < 3000)
       ) {
         return;
       }
       if (processingRef.current) return;
+
       lastScanRef.current = { payload: cleanPayload, timestamp: nowMs };
       processingRef.current = true;
       setSubmitting(true);
-      setSubmittingStage('Memverifikasi lokasi & absensi...');
+      setSubmittingStage('Memvalidasi QR, GPS & menyimpan ke Firestore...');
       setDistanceHelp(null);
       setResult(null);
 
       try {
+        // Stop scanning immediately so the QR is never read repeatedly
         stopCamera();
 
-        // Fast-path: check against in-memory cached profile, storeSettings, server clock & warm GPS
-        const cachedClock = getCachedJakartaClock();
-        const cachedCoords = coordsRef.current;
-        const hasWarmGps = Boolean(
-          cachedCoords &&
-            cachedCoords.accuracy <= 120 &&
-            Date.now() - cachedCoords.timestamp < 30000
-        );
-
-        if (
-          profile &&
-          profile.isActive === true &&
-          storeSettings &&
-          storeSettings.qrEnabled === true &&
-          storeSettings.activeQrHash &&
-          cachedClock &&
-          hasWarmGps &&
-          cachedCoords &&
-          !todayAttendance?.checkOutAt
-        ) {
-          const incomingHash = await sha256Hex(cleanPayload);
-          if (incomingHash.toLowerCase() !== storeSettings.activeQrHash.trim().toLowerCase()) {
-            setResult({
-              ok: false,
-              text: 'Data QR Code tidak ditemukan atau sudah diganti. Gunakan QR resmi toko Wigata Digitalprint.',
-            });
-            return;
-          }
-
-          const storeLat = Number(storeSettings.latitude);
-          const storeLng = Number(storeSettings.longitude);
-          const radiusMeters = Number(storeSettings.radiusMeters) || 100;
-          const dist = haversineDistanceMeters(cachedCoords.lat, cachedCoords.lng, storeLat, storeLng);
-
-          if (Number.isFinite(storeLat) && Number.isFinite(storeLng) && dist <= radiusMeters) {
-            const isCheckIn = !todayAttendance || todayAttendance.dateKey !== cachedClock.dateKey;
-            const workStartStr = storeSettings.workStartTime || '08:30';
-            const workEndStr = storeSettings.workEndTime || '17:00';
-            const startSeconds = parseTimeToSeconds(workStartStr, 8, 30);
-            const endSeconds = parseTimeToSeconds(workEndStr, 17, 0);
-
-            playSuccessBeep();
-            if (isCheckIn) {
-              const isLate = cachedClock.totalSeconds > startSeconds;
-              const lateMinutes = isLate
-                ? Math.max(1, Math.ceil((cachedClock.totalSeconds - startSeconds) / 60))
-                : 0;
-              setResult({
-                ok: true,
-                text: isLate
-                  ? `${profile.name} — Absen Masuk tercatat pukul ${cachedClock.timeWib} WIB (Terlambat ${lateMinutes} menit).`
-                  : `${profile.name} — Absen Masuk berhasil tepat waktu pukul ${cachedClock.timeWib} WIB.`,
-              });
-            } else {
-              const earlyLeave = cachedClock.totalSeconds < endSeconds;
-              setResult({
-                ok: true,
-                text: earlyLeave
-                  ? `${profile.name} — Absen Pulang tercatat pukul ${cachedClock.timeWib} WIB (sebelum jam pulang ${workEndStr} WIB).`
-                  : `${profile.name} — Absen Pulang berhasil pukul ${cachedClock.timeWib} WIB. Terima kasih!`,
-              });
-            }
-
-            // Release UI immediately so next scan is never blocked; save to Firestore in background
-            setSubmitting(false);
-            processingRef.current = false;
-
-            void submitAttendanceViaFirestore(firebaseUser.uid, cleanPayload, cachedCoords)
-              .then((bgResult) => {
-                if (!bgResult.ok) {
-                  console.log('[Attendance background save failed]:', bgResult.text);
-                  setResult({ ok: false, text: bgResult.text });
-                } else {
-                  onScanSuccess();
-                }
-              })
-              .catch((bgErr) => {
-                console.log('[Attendance background save error]:', bgErr);
-                setResult({
-                  ok: false,
-                  text: translateUnexpectedError(bgErr, 'Gagal menyimpan absensi ke server.'),
-                });
-              });
-            return;
-          }
-        }
-
-        // Standard verified path (waits for fresh GPS/server clock if cache wasn't warm)
         const gpsPromise = requestGps(false);
         const firestoreResult = await submitAttendanceViaFirestore(
           firebaseUser.uid,
           cleanPayload,
           gpsPromise
         );
+
+        // Only play success beep and display success AFTER Firestore confirms commit
         if (firestoreResult.ok) {
+          processedSuccessRef.current.add(sessionKey);
           playSuccessBeep();
           onScanSuccess();
+        } else {
+          // Allow user to retry the same QR poster via "Scan Ulang" after an error
+          lastScanRef.current = { payload: '', timestamp: 0 };
         }
         setResult(firestoreResult);
       } catch (err) {
+        lastScanRef.current = { payload: '', timestamp: 0 };
         setResult({
           ok: false,
           text: translateUnexpectedError(err, 'Gagal memproses verifikasi absensi.'),
@@ -668,12 +624,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     [
       firebaseUser,
       onScanSuccess,
-      profile,
       requestGps,
       stopCamera,
-      storeSettings,
       submitAttendanceViaFirestore,
-      todayAttendance,
+      todayAttendance?.checkInTimeWib,
     ]
   );
 
@@ -700,13 +654,21 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       return;
     }
 
+    if (startingCameraRef.current) return;
     const hadActiveStream = Boolean(streamRef.current);
     stopCamera();
+    const requestId = cameraRequestIdRef.current;
+    startingCameraRef.current = true;
     setCameraStarting(true);
+    console.log('[ABSENSI 1/10] Kamera diminta (facingMode:', targetFacing, ')');
 
-    // Give Android 11 camera HAL a brief release window when switching lenses
+    // Give Android/iOS camera HAL a brief release window when switching lenses
     if (hadActiveStream) {
-      await new Promise((r) => window.setTimeout(r, 150));
+      await new Promise((r) => window.setTimeout(r, 180));
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) {
+        startingCameraRef.current = false;
+        return;
+      }
     }
 
     let stream: MediaStream | null = null;
@@ -825,7 +787,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       }
     }
 
-    if (!stream) {
+    if (!stream || !isMountedRef.current || cameraRequestIdRef.current !== requestId) {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      startingCameraRef.current = false;
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) return;
+
       setCameraStarting(false);
       setCameraActive(false);
       await refreshPermissionStates();
@@ -842,35 +810,43 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         setResult({
           ok: false,
           text: isInIframe
-            ? 'Kamera live diblokir karena aplikasi masih dibuka di dalam pratinjau/iframe. Ketuk "Buka di Tab Chrome Penuh" atau gunakan "Foto QR (Kamera HP)".'
-            : 'Izin kamera ditolak oleh browser HP. Aktifkan izin Kamera di ikon gembok/setelan Chrome, atau langsung gunakan tombol "Foto QR (Kamera HP)".',
+            ? 'Kamera live diblokir karena aplikasi masih dibuka di dalam pratinjau/iframe. Buka langsung di tab Chrome/Safari penuh atau gunakan "Foto QR (Kamera HP)".'
+            : 'Izin kamera ditolak oleh browser HP (NotAllowedError). Aktifkan izin Kamera melalui pengaturan browser di bawah, lalu ketuk "Ulangi Aktivasi Kamera".',
         });
       } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
         setCameraBlockedHelp(true);
         setResult({
           ok: false,
-          text: 'Kamera sedang digunakan aplikasi lain atau belum dilepas sistem Android. Tutup aplikasi kamera lain atau langsung pakai tombol "Foto QR (Kamera HP)".',
+          text: 'Kamera sedang digunakan aplikasi lain (NotReadableError). Tutup aplikasi kamera lain lalu ketuk "Ulangi Aktivasi Kamera", atau gunakan "Foto QR (Kamera HP)".',
         });
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
         setCameraBlockedHelp(true);
         setResult({
           ok: false,
-          text: 'Kamera live tidak terdeteksi oleh browser. Gunakan tombol "Foto QR (Kamera HP)" atau "Pilih Gambar / Kamera".',
+          text: 'Kamera belakang tidak ditemukan pada perangkat ini (NotFoundError). Gunakan tombol "Foto QR (Kamera HP)" atau "Pilih Gambar / Kamera".',
+        });
+      } else if (errName === 'OverconstrainedError' || errName === 'ConstraintNotSatisfiedError') {
+        setCameraBlockedHelp(true);
+        setResult({
+          ok: false,
+          text: 'Resolusi kamera tidak didukung perangkat ini (OverconstrainedError). Ketuk "Ulangi Aktivasi Kamera" atau gunakan "Foto QR (Kamera HP)".',
         });
       } else {
         setCameraBlockedHelp(true);
         setResult({
           ok: false,
-          text: `Gagal mengakses kamera (${errName || translateUnexpectedError(errMsg, 'tidak diketahui')}). Gunakan tombol "Foto QR (Kamera HP)".`,
+          text: `Gagal mengakses kamera (${errName || translateUnexpectedError(errMsg, 'tidak diketahui')}). Ketuk "Ulangi Aktivasi Kamera" atau gunakan "Foto QR (Kamera HP)".`,
         });
       }
       return;
     }
 
+    startingCameraRef.current = false;
     setCameraPermState('granted');
     streamRef.current = stream;
+    console.log('[ABSENSI 2/10] Izin kamera diberikan');
 
-    // Warm up GPS AFTER camera permission/stream succeeds so Android 11 doesn't conflict permission dialogs
+    // Warm up GPS AFTER camera permission/stream succeeds so Android/iOS don't conflict permission dialogs
     startRealtimeGpsWarmup();
 
     const videoTrack = stream.getVideoTracks()[0];
@@ -904,10 +880,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     videoEl.srcObject = stream;
 
     const tryPlay = async () => {
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) return;
       try {
         await videoEl.play();
+        if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) return;
         setVideoPausedPrompt(false);
         setCameraStarting(false);
+        console.log('[ABSENSI 3/10] Kamera aktif');
       } catch {
         setVideoPausedPrompt(true);
         setCameraStarting(false);
@@ -923,7 +902,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
     await tryPlay();
     window.setTimeout(() => {
-      setCameraStarting(false);
+      if (isMountedRef.current && cameraRequestIdRef.current === requestId) {
+        setCameraStarting(false);
+      }
     }, 600);
 
     // Enumerate camera lenses asynchronously so video preview starts instantly
@@ -931,7 +912,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       navigator.mediaDevices
         .enumerateDevices()
         .then((devices) => {
-          setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+          if (isMountedRef.current) {
+            setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+          }
         })
         .catch(() => {});
     }
@@ -964,7 +947,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               return;
             }
           } catch {
-            // Fall through to centered qrbox jsQR decode
+            // Fall through to jsQR decode
           }
         }
 
@@ -973,11 +956,14 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
 
-        // Decode only the centered square qrbox (~68% of shorter side) for fast 16fps decoding;
-        // check full frame every 5th tick as fallback for off-center scans.
-        const useFullFrame = frameCount % 5 === 0;
+        // Decode crisp centered square qrbox (~72% of shorter side, up to 640px) for reliable
+        // Android Chrome & iPhone Safari decoding; run full-frame fallback every 4th tick.
+        const useFullFrame = frameCount % 4 === 0;
+        const inversionMode: 'dontInvert' | 'attemptBoth' =
+          frameCount % 8 === 0 ? 'attemptBoth' : 'dontInvert';
+
         if (useFullFrame) {
-          const maxDim = 640;
+          const maxDim = 800;
           const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
           const w = Math.max(1, Math.floor(vid.videoWidth * scale));
           const h = Math.max(1, Math.floor(vid.videoHeight * scale));
@@ -985,23 +971,23 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           if (canvas.height !== h) canvas.height = h;
           ctx.drawImage(vid, 0, 0, w, h);
         } else {
-          const cropSize = Math.floor(Math.min(vid.videoWidth, vid.videoHeight) * 0.68);
+          const cropSize = Math.floor(Math.min(vid.videoWidth, vid.videoHeight) * 0.72);
           const sx = Math.floor((vid.videoWidth - cropSize) / 2);
           const sy = Math.floor((vid.videoHeight - cropSize) / 2);
-          const outSize = Math.min(480, cropSize);
+          const outSize = Math.min(640, cropSize);
           if (canvas.width !== outSize) canvas.width = outSize;
           if (canvas.height !== outSize) canvas.height = outSize;
           ctx.drawImage(vid, sx, sy, cropSize, cropSize, 0, 0, outSize, outSize);
         }
 
-        const qrText = decodeCanvasWithJsQr(canvas, 'dontInvert', false);
+        const qrText = decodeCanvasWithJsQr(canvas, inversionMode, false);
         if (qrText) {
           void submitScannedQr(qrText);
         }
       } finally {
         scanningFrame = false;
       }
-    }, 60);
+    }, 90);
   };
 
   const handleManualSnapshotScan = async () => {
@@ -1433,13 +1419,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
           {cameraBlockedHelp && (
             <div className="rounded-xl border border-red-200 bg-white p-3.5 text-xs font-normal text-slate-700 space-y-2.5">
-              <p className="font-bold text-slate-900">Cara Menggunakan di HP Android:</p>
+              <p className="font-bold text-slate-900">Cara Mengaktifkan Izin Kamera di HP:</p>
               <ol className="list-decimal space-y-1 pl-4">
                 <li>
-                  <strong>Cara Langsung Tanpa Izin Browser:</strong> Ketuk tombol <strong>Foto QR (Kamera HP)</strong> di bawah untuk memotret poster QR langsung dengan aplikasi kamera bawaan Android.
+                  <strong>Android Chrome:</strong> Ketuk ikon garis/gembok di kiri alamat web &rarr; <strong>Izin</strong> &rarr; aktifkan <strong>Kamera</strong> &amp; <strong>Lokasi</strong>, lalu muat ulang halaman.
                 </li>
                 <li>
-                  <strong>Untuk Kamera Live:</strong> Ketuk ikon garis/gembok di sebelah kiri URL Chrome &rarr; <strong>Izin</strong> &rarr; aktifkan <strong>Kamera</strong> &amp; <strong>Lokasi</strong>, lalu muat ulang halaman.
+                  <strong>iPhone Safari:</strong> Buka <strong>Pengaturan &rarr; Safari &rarr; Kamera &rarr; Izinkan</strong> (atau ketuk ikon <strong>aA</strong> di kolom alamat &rarr; <strong>Pengaturan Situs Web &rarr; Kamera &rarr; Izinkan</strong>), lalu muat ulang halaman.
+                </li>
+                <li>
+                  <strong>Alternatif Instan:</strong> Ketuk tombol <strong>Foto QR (Kamera HP)</strong> untuk memotret poster QR langsung dengan kamera bawaan HP.
                 </li>
               </ol>
 
@@ -1452,9 +1441,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                     className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056]"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Buka di Tab Chrome Penuh</span>
+                    <span>Buka di Tab Chrome/Safari Penuh</span>
                   </a>
                 )}
+                <button
+                  type="button"
+                  onClick={() => openCameraStream(facingMode)}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Ulangi Aktivasi Kamera</span>
+                </button>
                 <label
                   htmlFor={cameraInputId}
                   className="inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700"
@@ -1463,6 +1460,23 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                   <span>Foto QR Sekarang</span>
                 </label>
               </div>
+            </div>
+          )}
+
+          {!result.ok && !cameraBlockedHelp && !distanceHelp && !isCompletedToday && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  lastScanRef.current = { payload: '', timestamp: 0 };
+                  setResult(null);
+                  void openCameraStream(facingMode);
+                }}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#143056]"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>Scan Ulang</span>
+              </button>
             </div>
           )}
         </div>
@@ -1592,8 +1606,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                       {submitting
                         ? submittingStage
                         : todayAttendance
-                        ? 'Buka Kamera (Absen Pulang)'
-                        : 'Buka Kamera (Absen Masuk)'}
+                        ? 'Aktifkan Kamera (Absen Pulang)'
+                        : 'Aktifkan Kamera (Absen Masuk)'}
                     </span>
                   </button>
 

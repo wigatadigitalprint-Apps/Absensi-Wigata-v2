@@ -9,7 +9,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { generateStoreQrToken, parseFriendlyError, sha256Hex } from '../lib/utils';
 import type { UserProfile } from '../types';
@@ -41,10 +41,12 @@ async function ensureDefaultStoreSettings(adminUid: string) {
     handleFirestoreError(err, OperationType.GET, 'storeSettings/main');
   }
   if (mainSnap && !mainSnap.exists()) {
+    const secretRef = doc(db, 'storeSettings', 'qrSecret');
     const initialToken = generateStoreQrToken();
     const initialHash = await sha256Hex(initialToken);
     try {
-      await setDoc(mainRef, {
+      const batch = writeBatch(db);
+      batch.set(mainRef, {
         storeName: 'Wigata Digitalprint',
         address: 'Jl. Percetakan Digitalprint No. 1 (Atur alamat & GPS di Pengaturan)',
         latitude: -6.2,
@@ -59,13 +61,7 @@ async function ensureDefaultStoreSettings(adminUid: string) {
         updatedAt: serverTimestamp(),
         updatedBy: adminUid,
       });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'storeSettings/main');
-    }
-
-    const secretRef = doc(db, 'storeSettings', 'qrSecret');
-    try {
-      await setDoc(secretRef, {
+      batch.set(secretRef, {
         activeQrToken: initialToken,
         qrEnabled: true,
         qrLabel: 'QR Resmi Toko Wigata Digitalprint',
@@ -73,8 +69,9 @@ async function ensureDefaultStoreSettings(adminUid: string) {
         updatedAt: serverTimestamp(),
         updatedBy: adminUid,
       });
+      await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'storeSettings/qrSecret');
+      handleFirestoreError(err, OperationType.WRITE, 'storeSettings/main');
     }
   }
 }
