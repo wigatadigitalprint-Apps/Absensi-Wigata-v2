@@ -608,6 +608,18 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    app.use((req: Request, res: Response, next) => {
+      if (
+        req.path === '/' ||
+        req.path === '/index.html' ||
+        req.path === '/sw.js' ||
+        req.path === '/dev-sw.js' ||
+        req.path === '/manifest.webmanifest'
+      ) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+      next();
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },

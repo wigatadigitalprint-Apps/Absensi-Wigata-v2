@@ -25,8 +25,6 @@ import {
 } from '../../lib/geolocation';
 import {
   fetchAuthoritativeJakartaClock,
-  fetchWithTimeout,
-  isBackendApiAvailable,
   parseTimeToSeconds,
 } from '../../lib/serverClock';
 import {
@@ -41,17 +39,6 @@ interface QrScannerViewProps {
   todayAttendance: AttendanceRecord | null;
   storeSettings: StoreSettings | null;
   onScanSuccess: () => void;
-}
-
-interface ScanApiResponse {
-  mode?: 'check_in' | 'check_out';
-  dateKey?: string;
-  timeWib?: string;
-  status?: string;
-  lateMinutes?: number;
-  distanceMeters?: number;
-  message?: string;
-  error?: string;
 }
 
 interface BarcodeDetectorLike {
@@ -220,9 +207,6 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   }, [storeSettings]);
 
   const refreshPermissionStates = useCallback(async () => {
-    // Eagerly probe backend API status so scan submit never waits on discovery
-    void isBackendApiAvailable().catch(() => {});
-
     if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
     try {
       const camPerm = await navigator.permissions.query({ name: 'camera' as PermissionName });
@@ -523,94 +507,14 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         stopCamera();
 
         const gpsPromise = requestGps(false);
-        const [hasBackendApi, rawToken] = await Promise.all([
-          isBackendApiAvailable(),
-          firebaseUser.getIdToken(),
-        ]);
-
-        let backendResultHandled = false;
-        if (hasBackendApi) {
-          const freshCoords = await gpsPromise;
-          setSubmittingStage('Mencatat absensi di server...');
-
-          const idToken = rawToken.replace(/[\r\n\s]+/g, '');
-          if (!idToken) {
-            throw new Error('Sesi login tidak valid. Silakan keluar lalu login ulang.');
-          }
-
-          const origin =
-            typeof window !== 'undefined' && window.location?.origin?.startsWith('http')
-              ? window.location.origin
-              : '';
-          const scanUrl = `${origin}/api/attendance/scan`;
-
-          try {
-            const res = await fetchWithTimeout(
-              scanUrl,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
-                },
-                body: JSON.stringify({
-                  qrPayload: cleanPayload,
-                  latitude: freshCoords.lat,
-                  longitude: freshCoords.lng,
-                  accuracy: freshCoords.accuracy,
-                }),
-              },
-              2500
-            );
-
-            const contentType = res.headers.get('content-type') || '';
-            const rawText = await res.text();
-            const isJson = contentType.includes('application/json');
-
-            if (res.status !== 404 && res.status < 500 && isJson && rawText) {
-              const data = JSON.parse(rawText) as ScanApiResponse;
-              backendResultHandled = true;
-              if (!res.ok) {
-                if (typeof data.distanceMeters === 'number' && storeSettings) {
-                  setDistanceHelp({
-                    distanceMeters: data.distanceMeters,
-                    radiusMeters: storeSettings.radiusMeters,
-                    userLat: freshCoords.lat,
-                    userLng: freshCoords.lng,
-                    userAccuracy: freshCoords.accuracy,
-                    storeLat: storeSettings.latitude,
-                    storeLng: storeSettings.longitude,
-                  });
-                }
-                setResult({
-                  ok: false,
-                  text:
-                    data.error ||
-                    'Validasi absensi gagal. Pastikan Anda memindai QR resmi di area toko.',
-                });
-              } else {
-                setResult({
-                  ok: true,
-                  text: data.message || 'Absensi berhasil tercatat pada server.',
-                });
-                onScanSuccess();
-              }
-            }
-          } catch {
-            // Fall back to verified Firestore flow when backend endpoint is unavailable
-          }
-        }
-
-        if (!backendResultHandled) {
-          const firestoreResult = await submitAttendanceViaFirestore(
-            firebaseUser.uid,
-            cleanPayload,
-            gpsPromise
-          );
-          setResult(firestoreResult);
-          if (firestoreResult.ok) {
-            onScanSuccess();
-          }
+        const firestoreResult = await submitAttendanceViaFirestore(
+          firebaseUser.uid,
+          cleanPayload,
+          gpsPromise
+        );
+        setResult(firestoreResult);
+        if (firestoreResult.ok) {
+          onScanSuccess();
         }
       } catch (err) {
         setResult({
@@ -622,7 +526,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         processingRef.current = false;
       }
     },
-    [firebaseUser, onScanSuccess, requestGps, stopCamera, storeSettings, submitAttendanceViaFirestore]
+    [firebaseUser, onScanSuccess, requestGps, stopCamera, submitAttendanceViaFirestore]
   );
 
   const openCameraStream = async (targetFacing: 'environment' | 'user', explicitDeviceId?: string) => {
