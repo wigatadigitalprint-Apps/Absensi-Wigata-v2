@@ -61,25 +61,29 @@ function translateUnexpectedError(err: unknown, fallback: string): string {
   return raw;
 }
 
-function decodeCanvasWithJsQr(canvas: HTMLCanvasElement): string | null {
+function decodeCanvasWithJsQr(
+  canvas: HTMLCanvasElement,
+  inversionAttempts: 'dontInvert' | 'attemptBoth' = 'dontInvert',
+  includeCrops = true
+): string | null {
   const w = canvas.width;
   const h = canvas.height;
   if (w <= 0 || h <= 0) return null;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
   const imageData = ctx.getImageData(0, 0, w, h);
-  const direct = jsQR(imageData.data, w, h, { inversionAttempts: 'attemptBoth' });
+  const direct = jsQR(imageData.data, w, h, { inversionAttempts });
   if (direct?.data) return direct.data;
 
   // Center crop fallback for distant photos
-  if (w >= 360 && h >= 360) {
+  if (includeCrops && w >= 360 && h >= 360) {
     for (const ratio of [0.65, 0.45]) {
       const cropW = Math.floor(w * ratio);
       const cropH = Math.floor(h * ratio);
       const sx = Math.floor((w - cropW) / 2);
       const sy = Math.floor((h - cropH) / 2);
       const cropData = ctx.getImageData(sx, sy, cropW, cropH);
-      const cropped = jsQR(cropData.data, cropW, cropH, { inversionAttempts: 'attemptBoth' });
+      const cropped = jsQR(cropData.data, cropW, cropH, { inversionAttempts: 'dontInvert' });
       if (cropped?.data) return cropped.data;
     }
   }
@@ -890,51 +894,65 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas tidak tersedia.');
 
-    const drawAndDecode = async (
+    const detectWithNative = async (
+      source: ImageBitmap | HTMLImageElement
+    ): Promise<string | null> => {
+      if (typeof window === 'undefined' || typeof window.BarcodeDetector !== 'function') {
+        return null;
+      }
+      try {
+        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        const foundList = await detector.detect(source);
+        const hit = foundList.find((b) => Boolean(b.rawValue));
+        return hit?.rawValue || null;
+      } catch {
+        return null;
+      }
+    };
+
+    const drawScaledAndDecode = (
       source: ImageBitmap | HTMLImageElement,
       naturalW: number,
-      naturalH: number
-    ): Promise<string | null> => {
-      if (typeof window !== 'undefined' && typeof window.BarcodeDetector === 'function') {
-        try {
-          const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-          const foundList = await detector.detect(source);
-          const hit = foundList.find((b) => Boolean(b.rawValue));
-          if (hit?.rawValue) return hit.rawValue;
-        } catch {
-          // Fall back to jsQR passes
-        }
-      }
-
+      naturalH: number,
+      maxDim: number,
+      inversionAttempts: 'dontInvert' | 'attemptBoth',
+      includeCrops: boolean
+    ): string | null => {
       const maxNatural = Math.max(naturalW, naturalH);
-      const dims = Array.from(
-        new Set([960, 1600, 2400].map((d) => Math.min(d, maxNatural)).filter((d) => d > 0))
-      );
-      for (const maxDim of dims) {
-        const scale = Math.min(1, maxDim / maxNatural);
-        const w = Math.max(1, Math.floor(naturalW * scale));
-        const h = Math.max(1, Math.floor(naturalH * scale));
-        canvas.width = w;
-        canvas.height = h;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(source, 0, 0, w, h);
-        const decoded = decodeCanvasWithJsQr(canvas);
-        if (decoded) return decoded;
-      }
-      return null;
+      if (maxNatural <= 0) return null;
+      const scale = Math.min(1, maxDim / maxNatural);
+      const w = Math.max(1, Math.floor(naturalW * scale));
+      const h = Math.max(1, Math.floor(naturalH * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(source, 0, 0, w, h);
+      return decodeCanvasWithJsQr(canvas, inversionAttempts, includeCrops);
     };
 
     if (typeof createImageBitmap === 'function') {
-      // Fast hardware-downscaled 1000px decode first so 12MP-48MP Android photos finish in <100ms
+      // 1) Fast hardware-downscaled bitmap (~900px): finishes in <100ms on most Android phones
+      let triedFast = false;
       try {
         const fastBitmap = await createImageBitmap(file, {
-          resizeWidth: 1000,
+          resizeWidth: 900,
           resizeQuality: 'medium',
         } as ImageBitmapOptions);
+        triedFast = true;
         try {
-          const fastRes = await drawAndDecode(fastBitmap, fastBitmap.width, fastBitmap.height);
-          if (fastRes) return fastRes;
+          const nativeFast = await detectWithNative(fastBitmap);
+          if (nativeFast) return nativeFast;
+
+          const jsFast = drawScaledAndDecode(
+            fastBitmap,
+            fastBitmap.width,
+            fastBitmap.height,
+            900,
+            'dontInvert',
+            true
+          );
+          if (jsFast) return jsFast;
         } finally {
           fastBitmap.close();
         }
@@ -942,38 +960,64 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         // Browser may not support resizeWidth option — fall through
       }
 
+      // 2) Full bitmap fallback (hardware BarcodeDetector first, then single 1400px attemptBoth pass)
       try {
         const bitmap = await createImageBitmap(file);
         try {
-          const res = await drawAndDecode(bitmap, bitmap.width, bitmap.height);
-          if (res) return res;
+          const nativeFull = await detectWithNative(bitmap);
+          if (nativeFull) return nativeFull;
+
+          if (!triedFast) {
+            const quickPass = drawScaledAndDecode(
+              bitmap,
+              bitmap.width,
+              bitmap.height,
+              900,
+              'dontInvert',
+              true
+            );
+            if (quickPass) return quickPass;
+          }
+
+          const mediumPass = drawScaledAndDecode(
+            bitmap,
+            bitmap.width,
+            bitmap.height,
+            1400,
+            'attemptBoth',
+            false
+          );
+          if (mediumPass) return mediumPass;
         } finally {
           bitmap.close();
         }
       } catch {
-        // Fall through to FileReader + Image
+        // Fall through to object URL Image loader
       }
+      if (triedFast) return null;
     }
 
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Gagal membaca file foto QR.'));
-      reader.readAsDataURL(file);
-    });
+    // 3) Lightweight Object URL loader (avoids slow base64 FileReader memory copy)
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Format gambar tidak didukung oleh browser.'));
+        el.src = objectUrl;
+      });
+      const nativeImg = await detectWithNative(img);
+      if (nativeImg) return nativeImg;
 
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Format gambar tidak didukung oleh browser.'));
-      el.src = dataUrl;
-    });
-
-    return drawAndDecode(
-      img,
-      img.naturalWidth || img.width,
-      img.naturalHeight || img.height
-    );
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      return (
+        drawScaledAndDecode(img, w, h, 900, 'dontInvert', true) ||
+        drawScaledAndDecode(img, w, h, 1400, 'attemptBoth', false)
+      );
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
   };
 
   const handlePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -985,8 +1029,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     setCameraBlockedHelp(false);
     setSubmittingStage('Membaca QR dari foto...');
     setSubmitting(true);
+
+    // Start locking GPS in parallel while photo QR is being decoded
+    startRealtimeGpsWarmup();
+    const prefetchedGpsPromise = requestGps(false);
+    prefetchedGpsPromise.catch(() => {});
+
     try {
       stopCamera();
+      // Yield one frame so Android paints the loading status before canvas decoding
+      await new Promise((r) => window.setTimeout(r, 0));
       const qrText = await decodePhotoFile(file);
 
       if (!qrText) {
