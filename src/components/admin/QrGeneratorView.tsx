@@ -35,13 +35,14 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
       if (snap.exists()) {
         const secretData = snap.data() as StoreQrSecret;
         setQrSecret(secretData);
-        const expectedHash = await sha256Hex(secretData.activeQrToken.trim());
+        const cleanToken = secretData.activeQrToken.trim();
+        const expectedHash = await sha256Hex(cleanToken);
         const storedHash = mainSnap.exists()
           ? String((mainSnap.data() as StoreSettings).activeQrHash || '').trim().toLowerCase()
           : '';
         setQrHashMismatch(!mainSnap.exists() || expectedHash.toLowerCase() !== storedHash);
 
-        const url = await QRCode.toDataURL(secretData.activeQrToken, {
+        const url = await QRCode.toDataURL(cleanToken, {
           width: 640,
           margin: 4,
           color: { dark: '#000000', light: '#FFFFFF' },
@@ -169,6 +170,12 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
     setStatusMsg(null);
     const nextEnabled = !qrSecret.qrEnabled;
     try {
+      const mainSnap = await getDoc(doc(db, 'storeSettings', 'main'));
+      if (!mainSnap.exists()) {
+        setQrHashMismatch(true);
+        setStatusMsg('Pengaturan toko belum tersinkron. Klik "Sinkronkan Hash QR" terlebih dahulu.');
+        return;
+      }
       const batch = writeBatch(db);
       batch.update(doc(db, 'storeSettings', 'main'), {
         qrEnabled: nextEnabled,

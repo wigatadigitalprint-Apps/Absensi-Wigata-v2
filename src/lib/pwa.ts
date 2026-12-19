@@ -49,6 +49,16 @@ function detectInitialState(): PwaState {
 
 let state: PwaState = detectInitialState();
 let initialized = false;
+let scannerBusy = false;
+let pendingReload = false;
+
+export function setScannerBusy(busy: boolean): void {
+  scannerBusy = busy;
+  if (!busy && pendingReload && typeof window !== 'undefined') {
+    pendingReload = false;
+    window.location.reload();
+  }
+}
 
 function notify() {
   listeners.forEach((cb) => cb());
@@ -85,16 +95,23 @@ export function initPWA(): void {
     let reloading = false;
     if (navigator.serviceWorker) {
       navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (hadController && !reloading) {
-          reloading = true;
-          window.location.reload();
+        if (!hadController || reloading) return;
+        if (scannerBusy) {
+          pendingReload = true;
+          return;
         }
+        reloading = true;
+        window.location.reload();
       });
     }
 
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
+        if (scannerBusy) {
+          pendingReload = true;
+          return;
+        }
         void updateSW(true);
       },
       onRegisteredSW(_swUrl, registration) {

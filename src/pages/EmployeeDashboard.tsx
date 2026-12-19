@@ -20,6 +20,7 @@ export const EmployeeDashboard: React.FC = () => {
   const [serverTimeWib, setServerTimeWib] = useState<string>('--:--:--');
   const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
   const [attendanceList, setAttendanceList] = useState<AttendanceRecord[]>([]);
+  const [todayDocRecord, setTodayDocRecord] = useState<AttendanceRecord | null>(null);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const serverBaseRef = useRef<{ serverEpochMs: number; perfNowMs: number } | null>(null);
 
@@ -108,9 +109,29 @@ export const EmployeeDashboard: React.FC = () => {
     return unsub;
   }, [profile]);
 
+  // Dedicated single-doc listener for today's attendance (never dropped when history > 100 rows)
+  useEffect(() => {
+    if (!profile || !todayKey) {
+      setTodayDocRecord(null);
+      return;
+    }
+    const docId = `${profile.uid}_${todayKey}`;
+    const unsub = onSnapshot(
+      doc(db, 'attendance', docId),
+      (snap) => {
+        setTodayDocRecord(snap.exists() ? (snap.data() as AttendanceRecord) : null);
+      },
+      (err) => {
+        // Ignore transient offline/unauthenticated snapshot errors during logout transitions
+        console.warn('[EmployeeDashboard] today attendance listener:', err?.message || err);
+      }
+    );
+    return unsub;
+  }, [profile, todayKey]);
+
   const todayRecord = useMemo(
-    () => attendanceList.find((a) => a.dateKey === todayKey) ?? null,
-    [attendanceList, todayKey]
+    () => todayDocRecord ?? attendanceList.find((a) => a.dateKey === todayKey) ?? null,
+    [todayDocRecord, attendanceList, todayKey]
   );
 
   if (!profile) return null;

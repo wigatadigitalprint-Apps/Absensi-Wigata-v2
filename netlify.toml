@@ -11,6 +11,11 @@
   status = 200
 
 [[headers]]
+  for = "/*"
+  [headers.values]
+    Permissions-Policy = "camera=(self), geolocation=(self)"
+
+[[headers]]
   for = "/"
   [headers.values]
     Cache-Control = "no-cache, no-store, must-revalidate"
@@ -22,6 +27,12 @@
 
 [[headers]]
   for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+    Service-Worker-Allowed = "/"
+
+[[headers]]
+  for = "/registerSW.js"
   [headers.values]
     Cache-Control = "no-cache, no-store, must-revalidate"
 

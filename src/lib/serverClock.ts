@@ -186,7 +186,7 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
     const headRes = await fetchWithTimeout(
       `${origin}/?_clock=${bust}`,
       { method: 'HEAD', cache: 'no-store' },
-      1800
+      4500
     );
     dateHeader = headRes.headers.get('date');
     console.log('[ServerClock] HEAD / status:', headRes.status, 'date:', dateHeader);
@@ -199,7 +199,7 @@ export async function fetchAuthoritativeJakartaClock(): Promise<ServerClock> {
       const getRes = await fetchWithTimeout(
         `${origin}/manifest.webmanifest?_clock=${bust}`,
         { method: 'GET', cache: 'no-store' },
-        1800
+        4500
       );
       dateHeader = getRes.headers.get('date');
       console.log('[ServerClock] GET manifest status:', getRes.status, 'date:', dateHeader);

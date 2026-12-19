@@ -27,6 +27,7 @@ import {
   fetchAuthoritativeJakartaClock,
   parseTimeToSeconds,
 } from '../../lib/serverClock';
+import { setScannerBusy } from '../../lib/pwa';
 import {
   haversineDistanceMeters,
   parseFriendlyError,
@@ -153,6 +154,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const [torchOn, setTorchOn] = useState(false);
 
   const [cameraPermState, setCameraPermState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
+  const geoPermStateRef = useRef<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
   const [coords, setCoords] = useState<GeoFix | null>(null);
   const [gpsLoading, setGpsLoading] = useState(false);
   const [liveGpsAccuracy, setLiveGpsAccuracy] = useState<number | null>(null);
@@ -258,6 +260,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
     try {
       const geoPerm = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
+      geoPermStateRef.current = geoPerm.state;
+      geoPerm.onchange = () => {
+        geoPermStateRef.current = geoPerm.state;
+      };
       if (geoPerm.state === 'granted') {
         startRealtimeGpsWarmup();
       }
@@ -306,6 +312,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   }, []);
 
   useEffect(() => {
+    setScannerBusy(cameraActive || cameraStarting || submitting);
+    return () => {
+      setScannerBusy(false);
+    };
+  }, [cameraActive, cameraStarting, submitting]);
+
+  useEffect(() => {
     isMountedRef.current = true;
     const handlePageHide = () => {
       stopCamera();
@@ -314,17 +327,29 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         realtimeWatchStopRef.current = null;
       }
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        // Release camera cleanly when app goes to background so Android never throws NotReadableError
+        if (streamRef.current || startingCameraRef.current) {
+          stopCamera();
+        }
+      } else if (document.visibilityState === 'visible') {
+        void refreshPermissionStates();
+      }
+    };
     window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       isMountedRef.current = false;
       window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       stopCamera();
       if (realtimeWatchStopRef.current) {
         realtimeWatchStopRef.current();
         realtimeWatchStopRef.current = null;
       }
     };
-  }, [stopCamera]);
+  }, [refreshPermissionStates, stopCamera]);
 
   const submitAttendanceViaFirestore = useCallback(
     async (
@@ -351,6 +376,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           }
         }
       };
+
+      if (typeof crypto === 'undefined' || !crypto.subtle) {
+        return {
+          ok: false,
+          text: 'Browser tidak mendukung enkripsi aman (Web Crypto). Buka aplikasi melalui HTTPS Chrome/Safari terbaru.',
+        };
+      }
 
       try {
         [freshCoords, userSnap, settingsSnap, clock, incomingHash] = await Promise.all([
@@ -609,15 +641,21 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           // Allow user to retry the same QR poster via "Scan Ulang" after an error
           lastScanRef.current = { payload: '', timestamp: 0 };
         }
-        setResult(firestoreResult);
+        if (isMountedRef.current) {
+          setResult(firestoreResult);
+        }
       } catch (err) {
         lastScanRef.current = { payload: '', timestamp: 0 };
-        setResult({
-          ok: false,
-          text: translateUnexpectedError(err, 'Gagal memproses verifikasi absensi.'),
-        });
+        if (isMountedRef.current) {
+          setResult({
+            ok: false,
+            text: translateUnexpectedError(err, 'Gagal memproses verifikasi absensi.'),
+          });
+        }
       } finally {
-        setSubmitting(false);
+        if (isMountedRef.current) {
+          setSubmitting(false);
+        }
         processingRef.current = false;
       }
     },
@@ -676,8 +714,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
     const getUserMediaWithTimeout = (
       constraints: MediaStreamConstraints,
-      ms = 4500
+      ms: number | null
     ): Promise<MediaStream> => {
+      if (ms === null) {
+        return navigator.mediaDevices.getUserMedia(constraints);
+      }
       return new Promise<MediaStream>((resolve, reject) => {
         let finished = false;
         const timer = window.setTimeout(() => {
@@ -716,6 +757,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             },
             audio: false,
           },
+          { video: { deviceId: { exact: explicitDeviceId } }, audio: false },
         ]
       : [
           {
@@ -730,7 +772,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           { video: true, audio: false },
         ];
 
-    const camTimeoutMs = cameraPermState === 'granted' ? 6000 : 15000;
+    // Never cut off a pending browser permission prompt with a timer; only time out when already granted.
+    const camTimeoutMs = cameraPermState === 'granted' ? 8000 : null;
     for (const constraints of constraintsList) {
       try {
         stream = await getUserMediaWithTimeout(constraints, camTimeoutMs);
@@ -846,8 +889,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     streamRef.current = stream;
     console.log('[ABSENSI 2/10] Izin kamera diberikan');
 
-    // Warm up GPS AFTER camera permission/stream succeeds so Android/iOS don't conflict permission dialogs
-    startRealtimeGpsWarmup();
+    // Warm up GPS only if location permission is already granted so Android/iOS don't pop two dialogs at once
+    if (geoPermStateRef.current === 'granted') {
+      startRealtimeGpsWarmup();
+    }
 
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
@@ -1012,11 +1057,15 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       }
     }
 
-    canvas.width = vid.videoWidth;
-    canvas.height = vid.videoHeight;
+    const maxSnapDim = 1024;
+    const scale = Math.min(1, maxSnapDim / Math.max(vid.videoWidth, vid.videoHeight));
+    const sw = Math.max(1, Math.floor(vid.videoWidth * scale));
+    const sh = Math.max(1, Math.floor(vid.videoHeight * scale));
+    canvas.width = sw;
+    canvas.height = sh;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
-    ctx.drawImage(vid, 0, 0, vid.videoWidth, vid.videoHeight);
+    ctx.drawImage(vid, 0, 0, sw, sh);
     const decoded = decodeCanvasWithJsQr(canvas);
     if (decoded) {
       await submitScannedQr(decoded);
@@ -1045,8 +1094,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const handleToggleFacing = () => {
     const next = facingMode === 'environment' ? 'user' : 'environment';
     setFacingMode(next);
+    setSelectedDeviceId('');
     if (cameraActive) {
-      openCameraStream(next);
+      void openCameraStream(next);
     }
   };
 
@@ -1122,6 +1172,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       }
 
       // 2) Full bitmap fallback (hardware BarcodeDetector first, then single 1400px attemptBoth pass)
+      let triedFullPass = false;
       try {
         const bitmap = await createImageBitmap(file);
         try {
@@ -1148,6 +1199,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             'attemptBoth',
             false
           );
+          triedFullPass = true;
           if (mediumPass) return mediumPass;
         } finally {
           bitmap.close();
@@ -1155,7 +1207,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       } catch {
         // Fall through to object URL Image loader
       }
-      if (triedFast) return null;
+      if (triedFast && triedFullPass) return null;
     }
 
     // 3) Lightweight Object URL loader (avoids slow base64 FileReader memory copy)
@@ -1191,10 +1243,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     setSubmittingStage('Membaca QR dari foto...');
     setSubmitting(true);
 
-    // Start locking GPS in parallel while photo QR is being decoded
-    startRealtimeGpsWarmup();
-    const prefetchedGpsPromise = requestGps(false);
-    prefetchedGpsPromise.catch(() => {});
+    // Only pre-warm GPS if permission is already granted so we don't trigger a competing dialog
+    if (geoPermStateRef.current === 'granted') {
+      startRealtimeGpsWarmup();
+    }
 
     try {
       stopCamera();
@@ -1425,6 +1477,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                   <strong>Android Chrome:</strong> Ketuk ikon garis/gembok di kiri alamat web &rarr; <strong>Izin</strong> &rarr; aktifkan <strong>Kamera</strong> &amp; <strong>Lokasi</strong>, lalu muat ulang halaman.
                 </li>
                 <li>
+                  <strong>Aplikasi Terpasang (PWA Android):</strong> Tekan lama ikon <strong>Absensi WG</strong> di layar utama &rarr; <strong>Info aplikasi / Setelan situs</strong> &rarr; izinkan <strong>Kamera</strong> &amp; <strong>Lokasi</strong>, lalu buka kembali aplikasi.
+                </li>
+                <li>
                   <strong>iPhone Safari:</strong> Buka <strong>Pengaturan &rarr; Safari &rarr; Kamera &rarr; Izinkan</strong> (atau ketuk ikon <strong>aA</strong> di kolom alamat &rarr; <strong>Pengaturan Situs Web &rarr; Kamera &rarr; Izinkan</strong>), lalu muat ulang halaman.
                 </li>
                 <li>
@@ -1614,7 +1669,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label
                       htmlFor={cameraInputId}
-                      onClick={() => startRealtimeGpsWarmup()}
+                      onClick={() => {
+                        if (geoPermStateRef.current === 'granted') startRealtimeGpsWarmup();
+                      }}
                       className={`inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 ${
                         submitting || (storeSettings ? !storeSettings.qrEnabled : false)
                           ? 'pointer-events-none opacity-50'
@@ -1626,7 +1683,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                     </label>
                     <label
                       htmlFor={galleryInputId}
-                      onClick={() => startRealtimeGpsWarmup()}
+                      onClick={() => {
+                        if (geoPermStateRef.current === 'granted') startRealtimeGpsWarmup();
+                      }}
                       className={`inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 ${
                         submitting || (storeSettings ? !storeSettings.qrEnabled : false)
                           ? 'pointer-events-none opacity-50'
@@ -1665,7 +1724,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                     className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     <SwitchCamera className="h-4 w-4" />
-                    <span>Balik</span>
+                    <span>{facingMode === 'environment' ? 'Depan' : 'Belakang'}</span>
                   </button>
                   {torchSupported ? (
                     <button
